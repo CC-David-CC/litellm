@@ -105,6 +105,52 @@ class CallerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reply.status, status)
         self.assertFalse(self.calls)
 
+    async def test_tool_results_precede_queued_follow_ups(self):
+        items = [
+            {"role": "user", "content": "Run two fixture commands."},
+            {"type": "function_call", "name": "shell", "arguments": "{}", "call_id": "call_a"},
+            {"type": "function_call", "name": "shell", "arguments": "{}", "call_id": "call_b"},
+            {"role": "user", "content": "First follow-up"},
+            {"type": "function_call_output", "call_id": "call_b", "output": "Result B"},
+            {"role": "user", "content": "Second follow-up"},
+            {"type": "function_call_output", "call_id": "call_a", "output": "Result A"},
+        ]
+        async with self.client.post(
+            "/v1/responses", headers={"Authorization": "Bearer key-a", "Idempotency-Key": "tool-order"},
+            json={"model": "qwen4-fast", "input": items},
+        ) as response:
+            self.assertEqual(response.status, 200)
+
+        messages = self.calls[0][3]["messages"]
+        self.assertEqual([message["role"] for message in messages], ["user", "assistant", "tool", "tool", "user", "user"])
+        self.assertEqual([call["id"] for call in messages[1]["tool_calls"]], ["call_a", "call_b"])
+        self.assertEqual(
+            [(message["tool_call_id"], message["content"]) for message in messages[2:4]],
+            [("call_b", "Result B"), ("call_a", "Result A")],
+        )
+        self.assertEqual([message["content"] for message in messages[4:]], ["First follow-up", "Second follow-up"])
+
+    async def test_missing_or_unmatched_tool_results_are_rejected(self):
+        items = [
+            {"role": "user", "content": "Run the fixture command."},
+            {"type": "function_call", "name": "shell", "arguments": "{}", "call_id": "call_a"},
+            {"role": "user", "content": "Follow-up"},
+        ]
+        result = {"type": "function_call_output", "call_id": "call_a", "output": "Result A"}
+        for tail in (
+            [],
+            [{**result, "call_id": "unmatched"}],
+            [result, result],
+            [{"role": "assistant", "content": "Another assistant turn"}, result],
+        ):
+            with self.subTest(tail=tail):
+                async with self.client.post(
+                    "/v1/responses", headers={"Authorization": "Bearer key-a", "Idempotency-Key": "invalid-tool-history"},
+                    json={"model": "qwen4-fast", "input": items + tail},
+                ) as response:
+                    self.assertEqual(response.status, 400)
+        self.assertFalse(self.calls)
+
     async def test_reasoning_item_has_an_empty_summary_before_the_first_delta(self):
         async with self.client.post(
             "/v1/responses",

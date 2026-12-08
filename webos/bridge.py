@@ -12,7 +12,7 @@ from litellm.responses.litellm_completion_transformation.streaming_iterator impo
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig as Translation,
 )
-from litellm.types.llms.openai import OutputItemAddedEvent
+from litellm.types.llms.openai import AllMessageValues, OutputItemAddedEvent
 from litellm.types.utils import ModelResponseStream
 
 LIMIT: Final = 128 * 1024 * 1024
@@ -88,6 +88,34 @@ def client_tool(tool: object) -> bool:
     )
 
 
+def order_tool_results(messages: list[AllMessageValues]) -> list[AllMessageValues]:
+    ordered: Final[list[AllMessageValues]] = []
+    follow_ups: Final[list[AllMessageValues]] = []
+    pending: Final[set[str]] = set()
+    for message in messages:
+        if message["role"] == "tool":
+            call_id: Final = message["tool_call_id"]
+            if call_id not in pending:
+                raise InvalidRequest("Tool results must match a pending tool call ID.")
+            pending.remove(call_id)
+        elif pending:
+            if message["role"] != "user":
+                raise InvalidRequest("A tool result is required for each pending call.")
+            follow_ups.append(message)
+            continue
+        elif message["role"] == "assistant":
+            pending.update(call["id"] for call in message.get("tool_calls") or ())
+
+        ordered.append(message)
+        if follow_ups and not pending:
+            ordered.extend(follow_ups)
+            follow_ups.clear()
+
+    if pending:
+        raise InvalidRequest("Supply tool results before requesting the next completion.")
+    return ordered
+
+
 def translate(data: dict, aliases: set[str], limits: dict) -> dict:
     if not isinstance(data, dict) or data.keys() - PARAMS:
         raise InvalidRequest("Unsupported Responses parameter. Send input history inline and use client-side tools.")
@@ -144,6 +172,7 @@ def translate(data: dict, aliases: set[str], limits: dict) -> dict:
         custom_llm_provider="custom_openai",
     )
     chat.pop("custom_llm_provider", None)
+    chat["messages"] = order_tool_results(chat["messages"])
     if (
         not isinstance(limits, dict)
         or limits.keys() - aliases
