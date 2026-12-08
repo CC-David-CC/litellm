@@ -1,0 +1,17 @@
+[Unit]
+Description=WebOS Responses API translation
+Requires=webos-responses.socket
+After=network.target
+
+[Service]
+DynamicUser=yes
+ExecStart=/opt/webos-responses/venv-1.109.1/bin/python -B /opt/webos-responses/bridge.py
+Environment=LITELLM_LOCAL_MODEL_COST_MAP=True DO_NOT_TRACK=true
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+Restart=on-failure

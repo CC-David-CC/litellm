@@ -1,0 +1,11 @@
+[Unit]
+Description=WebOS Responses bridge socket
+
+[Socket]
+ListenStream=/run/webos-responses.sock
+SocketMode=0660
+SocketGroup=caddy
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target
