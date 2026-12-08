@@ -15,7 +15,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
 from litellm.types.llms.openai import OutputItemAddedEvent
 from litellm.types.utils import ModelResponseStream
 
-LIMIT: Final = 64 * 1024 * 1024
+LIMIT: Final = 128 * 1024 * 1024
 GATEWAY: Final = "http://127.0.0.1:38141/v1"
 PARAMS: Final = frozenset(
     {
@@ -219,6 +219,7 @@ async def send_stream(request: web.Request, upstream: ClientResponse, data: dict
 
 def application(gateway: str = GATEWAY) -> web.Application:
     app = web.Application(client_max_size=LIMIT + 1, handler_args={"auto_decompress": False})
+    limit_error: Final = f"The JSON body exceeds {LIMIT // (1024 * 1024)} MiB."
 
     async def client_lifecycle(app):
         async with ClientSession(
@@ -241,18 +242,18 @@ def application(gateway: str = GATEWAY) -> web.Application:
         if request.content_type != "application/json" or request.headers.get("Content-Encoding"):
             return error(400, "Provide uncompressed JSON.")
         if request.content_length is not None and request.content_length > LIMIT:
-            return error(413, "The JSON body exceeds 64 MiB.")
+            return error(413, limit_error)
         try:
             raw = await request.read()
             if len(raw) > LIMIT:
-                return error(413, "The JSON body exceeds 64 MiB.")
+                return error(413, limit_error)
             data = json.loads(raw)
             del raw
             limits = json.loads(request.headers.get("X-Qcodex-Output-Limits", "{}"))
             chat = await asyncio.to_thread(translate, data, aliases, limits)
             wire = json.dumps(chat, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         except web.HTTPRequestEntityTooLarge:
-            return error(413, "The JSON body exceeds 64 MiB.")
+            return error(413, limit_error)
         except InvalidRequest as exc:
             return error(400, str(exc))
         except (ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
