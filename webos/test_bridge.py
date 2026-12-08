@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -27,6 +28,25 @@ class CallerTests(unittest.IsolatedAsyncioTestCase):
                     "X-Account" in request.headers,
                 )
             )
+            if data.get("stream"):
+                response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await response.prepare(request)
+                for delta, finish in (
+                    ({"role": "assistant"}, None),
+                    ({"reasoning_content": "Fixture reasoning."}, None),
+                    ({"content": "ok"}, None),
+                    ({}, "stop"),
+                ):
+                    chunk = {
+                        "id": "chatcmpl-stream",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": data["model"],
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                    }
+                    await response.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+                await response.write(b"data: [DONE]\n\n")
+                return response
             return web.json_response(
                 {
                     "id": "chatcmpl-ok",
@@ -84,6 +104,26 @@ class CallerTests(unittest.IsolatedAsyncioTestCase):
             ) as reply:
                 self.assertEqual(reply.status, status)
         self.assertFalse(self.calls)
+
+    async def test_reasoning_item_has_an_empty_summary_before_the_first_delta(self):
+        async with self.client.post(
+            "/v1/responses",
+            headers={"Authorization": "Bearer key-a"},
+            json={"model": "qwen4-fast", "input": "hello", "stream": True, "reasoning": {"effort": "low"}},
+        ) as response:
+            self.assertEqual(response.status, 200)
+            events = [json.loads(line[6:]) for line in (await response.text()).splitlines() if line.startswith("data: ")]
+
+        delta_index, delta = next(
+            (index, event) for index, event in enumerate(events) if event["type"] == "response.reasoning_summary_text.delta"
+        )
+        item = next(
+            event["item"] for event in events[:delta_index]
+            if event["type"] == "response.output_item.added" and event["item"]["id"] == delta["item_id"]
+        )
+        self.assertEqual(item["summary"], [])
+        self.assertEqual(delta["delta"], "Fixture reasoning.")
+        self.assertEqual(events[-1]["type"], "response.completed")
 
 
 if __name__ == "__main__":

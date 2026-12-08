@@ -12,6 +12,7 @@ from litellm.responses.litellm_completion_transformation.streaming_iterator impo
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig as Translation,
 )
+from litellm.types.llms.openai import OutputItemAddedEvent
 from litellm.types.utils import ModelResponseStream
 
 LIMIT: Final = 64 * 1024 * 1024
@@ -197,8 +198,15 @@ async def send_stream(request: web.Request, upstream: ClientResponse, data: dict
     await downstream.prepare(request)
     try:
         async for event in iterator:
+            outgoing: Final = (
+                event.model_copy(update={"item": event.item.model_copy(update={"summary": []})})
+                if isinstance(event, OutputItemAddedEvent)
+                and getattr(event.item, "type", None) == "reasoning"
+                and getattr(event.item, "summary", None) is None
+                else event
+            )
             await downstream.write(
-                f"event: {event.type}\ndata: {event.model_dump_json(exclude_none=True)}\n\n".encode()
+                f"event: {outgoing.type}\ndata: {outgoing.model_dump_json(exclude_none=True)}\n\n".encode()
             )
     except (ClientError, TimeoutError, ValueError, IndexError, KeyError, TypeError):
         await downstream.write(
