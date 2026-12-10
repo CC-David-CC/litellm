@@ -6,6 +6,7 @@ import os
 import socket
 from collections.abc import AsyncIterator
 from typing import Final
+from uuid import UUID
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, DummyCookieJar, web
 from litellm.responses.litellm_completion_transformation.streaming_iterator import LiteLLMCompletionStreamingIterator
@@ -60,7 +61,7 @@ def reply_headers(response: ClientResponse) -> dict[str, str]:
         "Cache-Control": "no-store",
         **{
             name: response.headers[name]
-            for name in ("X-Request-ID", "Retry-After", "WWW-Authenticate")
+            for name in ("X-Request-ID", "Retry-After", "WWW-Authenticate", "X-WebOS-Worker-Group")
             if name in response.headers
         },
     }
@@ -288,6 +289,17 @@ def application(gateway: str = GATEWAY) -> web.Application:
         except (ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
             return error(400, "Invalid model, input, tools, or unsupported Responses options.")
         del chat
+        metadata = data.get("client_metadata")
+        if isinstance(metadata, dict):
+            for field, header in (("thread_id", "X-WebOS-QCodex-Thread"), ("turn_id", "X-WebOS-QCodex-Turn")):
+                value = metadata.get(field)
+                if isinstance(value, str):
+                    try:
+                        headers[header] = str(UUID(value))
+                    except ValueError:
+                        pass
+            if "X-WebOS-QCodex-Thread" not in headers:
+                headers.pop("X-WebOS-QCodex-Turn", None)
         for name in ("X-Forwarded-For", "Idempotency-Key"):
             values = request.headers.getall(name, [])
             if len(values) > 1:
