@@ -9,6 +9,7 @@ from bridge import application
 class CallerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls = []
+        self.codex_attribution = []
         self.names = {"Bearer key-a": "account-a", "Bearer key-b": "account-b"}
         gateway = web.Application()
 
@@ -19,6 +20,8 @@ class CallerTests(unittest.IsolatedAsyncioTestCase):
 
         async def complete(request):
             data = await request.json()
+            self.codex_attribution.append(tuple(request.headers.get("X-WebOS-QCodex-" + part)
+                                                for part in ("Thread", "Turn", "Goal")))
             self.calls.append(
                 (
                     self.names[request.headers["Authorization"]],
@@ -90,6 +93,23 @@ class CallerTests(unittest.IsolatedAsyncioTestCase):
             [("account-a", "192.0.2.1", "key-a"), ("account-b", "2001:db8::2", "key-b")],
         )
         self.assertTrue(all(not extra and "max_tokens" not in body for _, _, _, body, extra in self.calls))
+
+    async def test_goal_attribution_requires_a_valid_thread_and_turn(self):
+        from uuid import uuid4
+
+        thread, turn, goal = (str(uuid4()) for _ in range(3))
+        for context, expected in [
+            (dict(thread_id=thread, turn_id=turn, webos_goal_id=goal), (thread, turn, goal)),
+            (dict(thread_id=thread, turn_id="unfinished", webos_goal_id=goal), (thread, None, None)),
+            (dict(turn_id=turn, webos_goal_id=goal), (None, None, None)),
+        ]:
+            async with self.client.post("/v1/responses",
+                    headers={"Authorization":"Bearer key-a", "Idempotency-Key": str(uuid4())},
+                    json={"model":"qwen4-fast","input":"hi","client_metadata":context}) as response:
+                self.assertEqual(response.status, 200)
+                await response.read()
+            self.assertEqual(self.codex_attribution[-1], expected)
+            self.assertEqual(self.calls[-1][0], "account-a")
 
     async def test_invalid_credentials_and_stateful_request_never_admitted(self):
         for key, extra, status in (

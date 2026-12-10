@@ -1,5 +1,7 @@
 # WebOS Responses bridge
 
+QCodex can attach its native thread, turn and goal IDs to a Responses request. The bridge forwards valid UUIDs to the gateway under the caller's WebOS identity. A goal requires both thread and turn identifiers. The gateway owns the account-scoped usage receipt and ledger charge.
+
 The service accepts stateless `POST /v1/responses` through Caddy and uses the LiteLLM 1.109.1 SDK to translate JSON and streaming events. WebOS owns authentication, request admission, tier selection and CC settlement. The service opens only its systemd-managed Unix socket and uses a fixed loopback WebOS upstream.
 
 For each request, the bridge uses the caller’s bearer for free model discovery, then for a single translated Chat Completions call. The gateway derives the owner and key ID from the credential. Caddy overwrites the forwarded IP with the address from its trusted ingress. The bridge forwards that address and the idempotency key on the model call, and returns the gateway request ID. When QCodex supplies thread and turn UUIDs, the bridge forwards them to the gateway for account-scoped worker placement. Successful responses include the verified worker group when the gateway identified the deployment. The raw bearer lives in request memory. The service has no access log, transcript database, shared customer credential or request retries. Tool definitions describe functions executed by the client.

@@ -291,7 +291,8 @@ def application(gateway: str = GATEWAY) -> web.Application:
         del chat
         metadata = data.get("client_metadata")
         if isinstance(metadata, dict):
-            for field, header in (("thread_id", "X-WebOS-QCodex-Thread"), ("turn_id", "X-WebOS-QCodex-Turn")):
+            for field, header in (("thread_id", "X-WebOS-QCodex-Thread"), ("turn_id", "X-WebOS-QCodex-Turn"),
+                                  ("webos_goal_id", "X-WebOS-QCodex-Goal")):
                 value = metadata.get(field)
                 if isinstance(value, str):
                     try:
@@ -300,6 +301,8 @@ def application(gateway: str = GATEWAY) -> web.Application:
                         pass
             if "X-WebOS-QCodex-Thread" not in headers:
                 headers.pop("X-WebOS-QCodex-Turn", None)
+            if "X-WebOS-QCodex-Turn" not in headers:
+                headers.pop("X-WebOS-QCodex-Goal", None)
         for name in ("X-Forwarded-For", "Idempotency-Key"):
             values = request.headers.getall(name, [])
             if len(values) > 1:
