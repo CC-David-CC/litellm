@@ -17,6 +17,7 @@ from litellm.types.llms.openai import AllMessageValues, OutputItemAddedEvent
 from litellm.types.utils import ModelResponseStream
 
 LIMIT: Final = 128 * 1024 * 1024
+CODEX_TURN_METADATA_BYTES: Final = 8096
 GATEWAY: Final = "http://127.0.0.1:38141/v1"
 PARAMS: Final = frozenset(
     {
@@ -247,6 +248,25 @@ async def send_stream(request: web.Request, upstream: ClientResponse, data: dict
     return downstream
 
 
+def fork_parent(raw: object, thread: str, turn: str) -> str | None:
+    if not isinstance(raw, str) or len(raw) > CODEX_TURN_METADATA_BYTES:
+        return None
+    try:
+        if len(raw.encode("utf-8")) > CODEX_TURN_METADATA_BYTES:
+            return None
+        details = json.loads(raw)
+        if not isinstance(details, dict) or details.get("thread_id") != thread or details.get("turn_id") != turn:
+            return None
+        parent = details.get("forked_from_thread_id")
+        if isinstance(parent, str):
+            parent = str(UUID(parent))
+            if parent != thread:
+                return parent
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
 def application(gateway: str = GATEWAY) -> web.Application:
     app = web.Application(client_max_size=LIMIT + 1, handler_args={"auto_decompress": False})
     limit_error: Final = f"The JSON body exceeds {LIMIT // (1024 * 1024)} MiB."
@@ -303,6 +323,11 @@ def application(gateway: str = GATEWAY) -> web.Application:
                 headers.pop("X-WebOS-QCodex-Turn", None)
             if "X-WebOS-QCodex-Turn" not in headers:
                 headers.pop("X-WebOS-QCodex-Goal", None)
+            else:
+                parent = fork_parent(metadata.get("x-codex-turn-metadata"), headers["X-WebOS-QCodex-Thread"],
+                                     headers["X-WebOS-QCodex-Turn"])
+                if parent is not None:
+                    headers["X-WebOS-QCodex-Fork-Parent"] = parent
         for name in ("X-Forwarded-For", "Idempotency-Key"):
             values = request.headers.getall(name, [])
             if len(values) > 1:

@@ -10,6 +10,7 @@ class CallerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls = []
         self.codex_attribution = []
+        self.fork_parents = []
         self.names = {"Bearer key-a": "account-a", "Bearer key-b": "account-b"}
         gateway = web.Application()
 
@@ -20,6 +21,7 @@ class CallerTests(unittest.IsolatedAsyncioTestCase):
 
         async def complete(request):
             data = await request.json()
+            self.fork_parents.append(request.headers.get("X-WebOS-QCodex-Fork-Parent"))
             self.codex_attribution.append(tuple(request.headers.get("X-WebOS-QCodex-" + part)
                                                 for part in ("Thread", "Turn", "Goal")))
             self.calls.append(
@@ -110,6 +112,33 @@ class CallerTests(unittest.IsolatedAsyncioTestCase):
                 await response.read()
             self.assertEqual(self.codex_attribution[-1], expected)
             self.assertEqual(self.calls[-1][0], "account-a")
+
+    async def test_fork_attribution_is_bound_to_the_child_thread_and_turn(self):
+        from uuid import uuid4
+
+        parent, thread, turn = (str(uuid4()) for _ in range(3))
+        nested = dict(forked_from_thread_id=parent, thread_id=thread, turn_id=turn)
+        cases = [
+            ("matching", json.dumps(nested), parent),
+            ("missing", None, None),
+            ("incomplete", "{", None),
+            ("array", "[]", None),
+            ("self", json.dumps(dict(nested, forked_from_thread_id=thread)), None),
+            ("invalid parent", json.dumps(dict(nested, forked_from_thread_id="invalid")), None),
+            ("other turn", json.dumps(dict(nested, turn_id=str(uuid4()))), None),
+            ("other thread", json.dumps(dict(nested, thread_id=str(uuid4()))), None),
+            ("over byte limit", json.dumps(dict(nested, label="é" * 4100), ensure_ascii=False), None),
+        ]
+        for name, raw, expected in cases:
+            with self.subTest(name=name):
+                context = {"thread_id": thread, "turn_id": turn, "x-codex-turn-metadata": raw}
+                async with self.client.post(
+                    "/v1/responses", headers={"Authorization": "Bearer key-a", "Idempotency-Key": str(uuid4())},
+                    json={"model": "qwen4-fast", "input": "test", "client_metadata": context},
+                ) as response:
+                    self.assertEqual(response.status, 200)
+                    await response.read()
+                self.assertEqual(self.fork_parents[-1], expected)
 
     async def test_invalid_credentials_and_stateful_request_never_admitted(self):
         for key, extra, status in (
