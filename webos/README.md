@@ -12,6 +12,16 @@ Send conversation history inline with `store: false`. This route supports text, 
 
 ## Install
 
+The bridge connects to the local WebOS API on port 38141 by default. For
+an independent gateway, set `WEBOS_INFERENCE_HTTP_PORT` in a service
+override to match its listener. Only a loopback port is configurable.
+For example, a gateway listening on port 38555 uses the following override.
+
+```ini
+[Service]
+Environment=WEBOS_INFERENCE_HTTP_PORT=38555
+```
+
 On the gateway host, install from this branch with administrator privileges.
 
 ```sh

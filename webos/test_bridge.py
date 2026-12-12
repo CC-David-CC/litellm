@@ -3,7 +3,15 @@ import json
 import unittest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from bridge import application
+from bridge import application, gateway_url
+
+
+class GatewayAddress(unittest.TestCase):
+    def test_only_loopback_port_selection(self):
+        self.assertEqual(gateway_url("38555"), "http://127.0.0.1:38555/v1")
+        for port in ("0", "80", "65536", "38555@other", "38555/x", "1.2", "", " 9999"):
+            with self.assertRaises(ValueError):
+                gateway_url(port)
 
 
 class CallerTests(unittest.IsolatedAsyncioTestCase):

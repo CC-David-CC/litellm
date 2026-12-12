@@ -18,7 +18,15 @@ from litellm.types.utils import ModelResponseStream
 
 LIMIT: Final = 128 * 1024 * 1024
 CODEX_TURN_METADATA_BYTES: Final = 8096
-GATEWAY: Final = "http://127.0.0.1:38141/v1"
+
+
+def gateway_url(port: str) -> str:
+    if not port.isascii() or not port.isdecimal() or not 1024 <= int(port) <= 65535:
+        raise ValueError("Invalid loopback inference port")
+    return f"http://127.0.0.1:{int(port)}/v1"
+
+
+GATEWAY: Final = gateway_url(os.environ.get("WEBOS_INFERENCE_HTTP_PORT", "38141"))
 PARAMS: Final = frozenset(
     {
         "model",
