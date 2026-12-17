@@ -15,6 +15,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
 )
 from litellm.types.llms.openai import AllMessageValues, OutputItemAddedEvent
 from litellm.types.utils import ModelResponseStream
+from structured_output import INVALID, NOT_JSON, StructuredOutput, completed_chunks, configure
 
 LIMIT: Final = 128 * 1024 * 1024
 CODEX_TURN_METADATA_BYTES: Final = 8096
@@ -126,7 +127,7 @@ def order_tool_results(messages: list[AllMessageValues]) -> list[AllMessageValue
     return ordered
 
 
-def translate(data: dict, aliases: set[str], limits: dict) -> dict:
+def translate(data: dict, aliases: set[str], limits: dict) -> tuple[dict, StructuredOutput | None]:
     if not isinstance(data, dict) or data.keys() - PARAMS:
         raise InvalidRequest("Unsupported Responses parameter. Send input history inline and use client-side tools.")
     if data.get("model") not in aliases:
@@ -195,17 +196,26 @@ def translate(data: dict, aliases: set[str], limits: dict) -> dict:
         chat["reasoning_effort"] = "off" if effort == "none" else effort
     if data.get("prompt_cache_key") is not None:
         chat["prompt_cache_key"] = data["prompt_cache_key"]
-    return chat
+    try:
+        output = configure(chat)
+    except ValueError as exc:
+        raise InvalidRequest(INVALID) from exc
+    return chat, output
 
 
 class ChatChunks:
     logging_obj = None
 
-    def __init__(self, response: ClientResponse):
+    def __init__(self, response: ClientResponse, completed: tuple[ModelResponseStream, ...] = ()):
         self.response = response
+        self.completed = completed
         self.chunks = self.read()
 
     async def read(self) -> AsyncIterator[ModelResponseStream]:
+        if self.completed:
+            for item in self.completed:
+                yield item
+            return
         async for line in self.response.content:
             if not line.startswith(b"data:"):
                 continue
@@ -225,11 +235,13 @@ class ChatChunks:
         await self.chunks.aclose()
 
 
-async def send_stream(request: web.Request, upstream: ClientResponse, data: dict) -> web.StreamResponse:
+async def send_stream(
+    request: web.Request, upstream: ClientResponse, data: dict, completed: tuple[ModelResponseStream, ...] = ()
+) -> web.StreamResponse:
     downstream = web.StreamResponse(headers={**reply_headers(upstream), "Content-Type": "text/event-stream"})
     iterator = LiteLLMCompletionStreamingIterator(
         model=data["model"],
-        litellm_custom_stream_wrapper=ChatChunks(upstream),
+        litellm_custom_stream_wrapper=ChatChunks(upstream, completed),
         request_input=data["input"],
         responses_api_request=data,
         custom_llm_provider="custom_openai",
@@ -308,7 +320,7 @@ def application(gateway: str = GATEWAY) -> web.Application:
             data = json.loads(raw)
             del raw
             limits = json.loads(request.headers.get("X-Qcodex-Output-Limits", "{}"))
-            chat = await asyncio.to_thread(translate, data, aliases, limits)
+            chat, output = await asyncio.to_thread(translate, data, aliases, limits)
             wire = json.dumps(chat, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         except web.HTTPRequestEntityTooLarge:
             return error(413, limit_error)
@@ -350,10 +362,22 @@ def application(gateway: str = GATEWAY) -> web.Application:
         ) as upstream:
             if upstream.status != 200:
                 return await passthrough(upstream)
-            if data.get("stream"):
+            if output is None and data.get("stream"):
                 return await send_stream(request, upstream, data)
+            if output is not None:
+                try:
+                    answer = await asyncio.to_thread(output.decode, await upstream.json())
+                    chunks = completed_chunks(answer) if data.get("stream") else ()
+                except (ClientError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
+                    failure = error(502, NOT_JSON)
+                    failure.headers.update(reply_headers(upstream))
+                    return failure
+                if chunks:
+                    return await send_stream(request, upstream, data, chunks)
+            else:
+                answer = await upstream.json()
             response = Translation.transform_chat_completion_response_to_responses_api_response(
-                request_input=data["input"], responses_api_request=data, chat_completion_response=await upstream.json()
+                request_input=data["input"], responses_api_request=data, chat_completion_response=answer
             )
             return web.Response(
                 text=response.model_dump_json(exclude_none=True),

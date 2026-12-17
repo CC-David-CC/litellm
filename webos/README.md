@@ -10,6 +10,38 @@ For each request, the bridge uses the caller’s bearer for free model discovery
 
 Send conversation history inline with `store: false`. This route supports text, embedded images on vision tiers, client-side tools, mapped reasoning levels and SSE. Stateful response lookup, hosted tools and WebSockets are outside this route. The normal WebOS account transcript policy applies to model requests. The request header `X-Qcodex-Output-Limits` optionally supplies per-model upper limits selected in Qcodex. An explicit `max_output_tokens` takes precedence.
 
+## Structured answers and qcodex chat names
+
+The WebOS Responses endpoint accepts `text.format.type` set to `json_schema`. For example, qcodex can ask the model for a short name for a conversation. The name is a separate model request and uses the same API key and account credits as a reply. A client can see the gateway request ID and worker group in the headers
+
+```json
+{
+  "model": "qwen4-llm-49-gpu",
+  "input": "Give a short title for a chat about planning a picnic.",
+  "store": false,
+  "stream": true,
+  "text": {
+    "format": {
+      "type": "json_schema",
+      "name": "codex_output_schema",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 36}},
+        "required": ["title"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+Send a closed object schema and require each field. Fields can be strings, numbers, integers, booleans, arrays or closed objects. The bridge accepts up to 64 fields per object, five levels below the root and a serialized schema of at most 16 KiB. Use letters, digits, hyphens and underscores in field names. References, patterns, unions and remote schemas are unsupported
+
+The bridge uses a single metered function call to get the structured answer. It validates the complete answer before sending JSON or streaming events. Only the exact qcodex title schema above uses the CLI's title cleanup and 36-character limit. With `tool_choice` set to `auto`, a declared client function can still be returned for the client to run. Use `none` to request data only. Structured requests reserve `structured_response` and allow one output at a time. Other requests keep the normal streaming path
+
+An unsupported schema returns HTTP 400 before generation. Incomplete or invalid structured results return HTTP 502 with the gateway request ID when available. Completed work can still cost credits. The bridge never retries generation on its own
+
 ## Install
 
 The bridge connects to the local WebOS API on port 38141 by default. For
@@ -27,8 +59,8 @@ On the gateway host, install from this branch with administrator privileges.
 ```sh
 install -d -m 0755 /opt/webos-responses
 python3 -m venv /opt/webos-responses/venv-1.109.1
-/opt/webos-responses/venv-1.109.1/bin/pip install 'litellm==1.109.1'
-install -m 0644 webos/bridge.py /opt/webos-responses/bridge.py
+/opt/webos-responses/venv-1.109.1/bin/pip install 'litellm==1.109.1' 'jsonschema==4.26.0'
+install -m 0644 webos/bridge.py webos/structured_output.py /opt/webos-responses/
 install -m 0644 webos/webos-responses.{service,socket} /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now webos-responses.socket
