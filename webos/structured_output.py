@@ -20,6 +20,16 @@ TITLE_SCHEMA: Final = {
     "additionalProperties": False,
 }
 
+RECAP_SCHEMA: Final = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string", "minLength": 1, "maxLength": 700},
+        "next_action": {"type": ["string", "null"], "maxLength": 200},
+    },
+    "required": ["summary", "next_action"],
+    "additionalProperties": False,
+}
+
 
 def _check_schema(node: object, depth: int = 0) -> None:
     if depth > 5 or not isinstance(node, dict):
@@ -47,6 +57,7 @@ def _check_schema(node: object, depth: int = 0) -> None:
         _check_schema(node.get("items"), depth + 1)
     elif not (
         (kind == "string" and keys <= {"enum", "minLength", "maxLength"})
+        or (kind == ["string", "null"] and keys <= {"minLength", "maxLength"})
         or (kind in ("integer", "number") and keys <= {"enum", "minimum", "maximum"})
         or (kind == "boolean" and not keys)
     ):
@@ -71,6 +82,7 @@ class StructuredOutput:
     validator: Draft202012Validator
     client_names: frozenset[str]
     codex_title: bool
+    codex_metadata: bool
 
     def decode(self, result: dict[str, object]) -> dict[str, object]:
         choices = result.get("choices")
@@ -137,7 +149,8 @@ def configure(chat: dict[str, object]) -> StructuredOutput | None:
     clients = frozenset(tool["function"]["name"] for tool in tools)
     if RESULT in clients:
         raise ValueError("Use a different function name for structured responses.")
-    codex_title = spec["name"] == "codex_output_schema" and spec.get("strict") is True and schema == TITLE_SCHEMA
+    native = spec["name"] == "codex_output_schema" and spec.get("strict") is True
+    codex_title = native and schema == TITLE_SCHEMA
     fn = {
         "name": RESULT,
         "description": (
@@ -157,7 +170,8 @@ def configure(chat: dict[str, object]) -> StructuredOutput | None:
         parallel_tool_calls=False,
         stream=False,
     )
-    return StructuredOutput(Draft202012Validator(schema), clients, codex_title)
+    metadata = codex_title or (native and schema == RECAP_SCHEMA)
+    return StructuredOutput(Draft202012Validator(schema), clients, codex_title, metadata)
 
 
 def completed_chunks(result: dict[str, object]) -> tuple[ModelResponseStream, ModelResponseStream]:

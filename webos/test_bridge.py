@@ -187,6 +187,50 @@ class CallerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([message["content"] for message in messages[4:]], ["First follow-up", "Second follow-up"])
 
+    async def test_binary_tool_history_can_be_replayed_without_changing_other_text(self) -> None:
+        original = "café\x00a\nb\x00" + r"\x00" + "\x00"
+        expected = "café\\x00a\nb" + r"\x00\x00\x00"
+        for retry in (False, True):
+            items = [
+                {"role": "user", "content": "Check output."},
+                {"type": "function_call", "name": "shell", "arguments": "{}", "call_id": "call_a"},
+                {"type": "function_call_output", "call_id": "call_a", "output": original},
+            ]
+            if retry:
+                items.append({"role": "user", "content": "Continue"})
+            async with self.client.post(
+                "/v1/responses", headers={"Authorization": "Bearer key-a", "Idempotency-Key": f"history-{retry}"},
+                json={"model": "qwen4-fast", "input": items, "stream": retry},
+            ) as response:
+                self.assertEqual(response.status, 200)
+                await response.read()
+            messages = self.calls[-1][3]["messages"]
+            self.assertEqual(messages[2], {"role": "tool", "content": expected, "tool_call_id": "call_a"})
+            self.assertEqual(len(messages), 4 if retry else 3)
+            if retry:
+                self.assertEqual(messages[-1]["content"], "Continue")
+
+    async def test_only_tool_text_is_escaped_in_mixed_output(self) -> None:
+        image = "data:image/png;base64,AAAA"
+        items = [
+            {"role": "user", "content": r"prompt\x00"},
+            {"type": "custom_tool_call", "name": "render", "input": "a", "call_id": "call_b"},
+            {"type": "custom_tool_call_output", "call_id": "call_b", "output": [
+                {"type": "input_text", "text": "file\x00name"},
+                {"type": "input_image", "image_url": image},
+            ]},
+        ]
+        async with self.client.post(
+            "/v1/responses", headers={"Authorization": "Bearer key-a", "Idempotency-Key": "mixed"},
+            json={"model": "qwen4-fast", "input": items},
+        ) as response:
+            self.assertEqual(response.status, 200)
+        messages = self.calls[-1][3]["messages"]
+        self.assertEqual(messages[0]["content"], r"prompt\x00")
+        text, picture = messages[2]["content"]
+        self.assertEqual(text, {"type": "text", "text": r"file\x00name"})
+        self.assertEqual(picture["image_url"]["url"], image)
+
     async def test_missing_or_unmatched_tool_results_are_rejected(self):
         items = [
             {"role": "user", "content": "Run the fixture command."},

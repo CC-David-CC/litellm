@@ -10,6 +10,16 @@ For each request, the bridge uses the caller’s bearer for free model discovery
 
 Send conversation history inline with `store: false`. This route supports text, embedded images on vision tiers, client-side tools, mapped reasoning levels and SSE. Stateful response lookup, hosted tools and WebSockets are outside this route. The normal WebOS account transcript policy applies to model requests. The request header `X-Qcodex-Output-Limits` optionally supplies per-model upper limits selected in Qcodex. An explicit `max_output_tokens` takes precedence.
 
+## Continuing a conversation
+
+Keep the Responses items in the client’s saved thread. A reasoning item, assistant message, function call and matching result each have their own meaning. The gateway derives Chat Completions messages for a single request. To reopen a chat, send its saved items again. Switching workers uses the same history.
+
+If a shell command returns a zero byte, the gateway shows the model the four printable characters `\x00` in the tool result. This works even for a result saved by an older client. It leaves the file, saved transcript, images, user text and function arguments unchanged. To reproduce this, return a string such as `"left\u0000right"` in a `function_call_output` with a matching call ID, then ask another question.
+
+Streaming text appears as it arrives. The bridge waits for a valid completion and the end of the provider stream before marking individual items done. A cutoff cannot turn a partial argument into an executable command. When a turn fails, correct the indicated problem or send a new message from the last completed step. Responses input errors include the item position and field and return HTTP 400 before a model call. Retrying identical invalid input will fail again.
+
+WebOS uses HTTP 429 with `account_busy` for occupied account slots and `tier_busy` for a busy worker. Follow the server’s `Retry-After` guidance and reuse the original idempotency key. Once a provider has started generating, an interrupted reply may have a charge. Check the receipt before resending.
+
 ## Structured answers and qcodex chat names
 
 The WebOS Responses endpoint accepts `text.format.type` set to `json_schema`. For example, qcodex can ask the model for a short name for a conversation. The name is a separate model request and uses the same API key and account credits as a reply. A client can see the gateway request ID and worker group in the headers
@@ -36,9 +46,9 @@ The WebOS Responses endpoint accepts `text.format.type` set to `json_schema`. Fo
 }
 ```
 
-Send a closed object schema and require each field. Fields can be strings, numbers, integers, booleans, arrays or closed objects. The bridge accepts up to 64 fields per object, five levels below the root and a serialized schema of at most 16 KiB. Use letters, digits, hyphens and underscores in field names. References, patterns, unions and remote schemas are unsupported
+Send a closed object schema and require each field. Fields can be strings, numbers, integers, booleans, arrays or closed objects. The bridge accepts up to 64 fields per object, five levels below the root and a serialized schema of at most 16 KiB. Use letters, digits, hyphens and underscores in field names. A required text field can use `["string", "null"]` with length limits. This lets a qcodex recap set `next_action` to a short suggestion or to JSON null when nothing remains. Other unions, references, patterns and remote schemas are unsupported.
 
-The bridge uses a single metered function call to get the structured answer. It validates the complete answer before sending JSON or streaming events. Only the exact qcodex title schema above uses the CLI's title cleanup and 36-character limit. With `tool_choice` set to `auto`, a declared client function can still be returned for the client to run. Use `none` to request data only. Structured requests reserve `structured_response` and allow one output at a time. Other requests keep the normal streaming path
+The bridge uses a single metered function call to get the structured answer. It validates the complete answer before sending JSON or streaming events. Only the exact qcodex title schema above uses the CLI's title cleanup and 36-character limit. For the exact qcodex title and recap formats, the bridge selects Low when the provider advertises Low and lacks an Off setting requested by the client. Ordinary requests keep the caller’s reasoning selection. With `tool_choice` set to `auto`, a declared client function can still be returned for the client to run. Use `none` to request data only. Structured requests reserve `structured_response` and allow one output at a time. Other requests keep the normal streaming path
 
 An unsupported schema returns HTTP 400 before generation. Incomplete or invalid structured results return HTTP 502 with the gateway request ID when available. Completed work can still cost credits. The bridge never retries generation on its own
 

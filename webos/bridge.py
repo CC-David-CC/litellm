@@ -9,11 +9,12 @@ from typing import Final
 from uuid import UUID
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, DummyCookieJar, web
+from conversation import InvalidCompletion, InvalidRequest, check_history, checked_response, committed_events
 from litellm.responses.litellm_completion_transformation.streaming_iterator import LiteLLMCompletionStreamingIterator
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig as Translation,
 )
-from litellm.types.llms.openai import AllMessageValues, OutputItemAddedEvent
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolMessage
 from litellm.types.utils import ModelResponseStream
 from structured_output import INVALID, NOT_JSON, StructuredOutput, completed_chunks, configure
 
@@ -54,13 +55,12 @@ PARAMS: Final = frozenset(
 CLIENT: Final = web.AppKey("client", ClientSession)
 
 
-class InvalidRequest(ValueError):
-    pass
-
-
 def error(status: int, message: str) -> web.Response:
+    detail = {"message": message, "type": "invalid_request_error" if status < 500 else "api_error"}
+    if status in (400, 502):
+        detail["code"] = "webos_invalid_request" if status == 400 else "webos_invalid_completion"
     return web.json_response(
-        {"error": {"message": message, "type": "invalid_request_error" if status < 500 else "api_error"}},
+        {"error": detail},
         status=status,
         headers={"Cache-Control": "no-store"},
     )
@@ -99,6 +99,24 @@ def client_tool(tool: object) -> bool:
     )
 
 
+def printable_tool_result(message: ChatCompletionToolMessage) -> ChatCompletionToolMessage:
+    """Expose binary separators to the model without rewriting the caller's saved result."""
+    content: Final = message["content"]
+    if isinstance(content, str):
+        return {**message, "content": content.replace("\x00", r"\x00")}
+    if not isinstance(content, list):
+        raise InvalidRequest("Chat Completions tool result must contain text or a list of content parts.")
+    return {
+        **message,
+        "content": [
+            {**part, "text": part["text"].replace("\x00", r"\x00")}
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            else part
+            for part in content
+        ],
+    }
+
+
 def order_tool_results(messages: list[AllMessageValues]) -> list[AllMessageValues]:
     ordered: Final[list[AllMessageValues]] = []
     follow_ups: Final[list[AllMessageValues]] = []
@@ -109,6 +127,7 @@ def order_tool_results(messages: list[AllMessageValues]) -> list[AllMessageValue
             if call_id not in pending:
                 raise InvalidRequest("Tool results must match a pending tool call ID.")
             pending.remove(call_id)
+            message = printable_tool_result(message)
         elif pending:
             if message["role"] != "user":
                 raise InvalidRequest("A tool result is required for each pending call.")
@@ -127,7 +146,9 @@ def order_tool_results(messages: list[AllMessageValues]) -> list[AllMessageValue
     return ordered
 
 
-def translate(data: dict, aliases: set[str], limits: dict) -> tuple[dict, StructuredOutput | None]:
+def translate(
+    data: dict, aliases: set[str], limits: dict, efforts: tuple[str, ...] = ()
+) -> tuple[dict, StructuredOutput | None]:
     if not isinstance(data, dict) or data.keys() - PARAMS:
         raise InvalidRequest("Unsupported Responses parameter. Send input history inline and use client-side tools.")
     if data.get("model") not in aliases:
@@ -139,20 +160,7 @@ def translate(data: dict, aliases: set[str], limits: dict) -> tuple[dict, Struct
     tools = data.get("tools", [])
     if not isinstance(tools, list) or not all(client_tool(t) for t in tools):
         raise InvalidRequest("Only client-executed function tools are supported.")
-    if not isinstance(data.get("input"), str):
-        if len(data["input"]) > 4096:
-            raise InvalidRequest("Supply up to 4096 input items.")
-        for item in data["input"]:
-            if not isinstance(item, dict) or item.get("type") not in (
-                None,
-                "message",
-                "reasoning",
-                "function_call",
-                "function_call_output",
-                "custom_tool_call",
-                "custom_tool_call_output",
-            ):
-                raise InvalidRequest("Unsupported input item. Send messages, reasoning, or client-side tool history.")
+    check_history(data["input"])
     reasoning = data.get("reasoning") or {}
     if (
         not isinstance(reasoning, dict)
@@ -200,6 +208,15 @@ def translate(data: dict, aliases: set[str], limits: dict) -> tuple[dict, Struct
         output = configure(chat)
     except ValueError as exc:
         raise InvalidRequest(INVALID) from exc
+    if (
+        output is not None
+        and output.codex_metadata
+        and chat.get("reasoning_effort") == "off"
+        and "low" in efforts
+        and "off" not in efforts
+        and "none" not in efforts
+    ):
+        chat["reasoning_effort"] = "low"
     return chat, output
 
 
@@ -207,12 +224,14 @@ class ChatChunks:
     logging_obj = None
 
     def __init__(self, response: ClientResponse, completed: tuple[ModelResponseStream, ...] = ()):
+        self.finish = ""
         self.response = response
         self.completed = completed
         self.chunks = self.read()
 
     async def read(self) -> AsyncIterator[ModelResponseStream]:
         if self.completed:
+            self.finish = self.completed[-1].choices[0].finish_reason
             for item in self.completed:
                 yield item
             return
@@ -221,10 +240,17 @@ class ChatChunks:
                 continue
             payload = line[5:].strip()
             if payload == b"[DONE]":
+                if not self.finish:
+                    raise InvalidCompletion("Chat Completions ended without a finish reason.")
                 return
             chunk = json.loads(payload)
             if "error" in chunk:
                 raise ValueError("Upstream stream failed.")
+            choices = chunk.get("choices")
+            if choices:
+                if self.finish or len(choices) != 1:
+                    raise InvalidCompletion("Chat Completions returned an unexpected choice.")
+                self.finish = choices[0].get("finish_reason") or ""
             yield ModelResponseStream(**chunk)
         raise ValueError("Upstream stream ended before completion.")
 
@@ -239,30 +265,55 @@ async def send_stream(
     request: web.Request, upstream: ClientResponse, data: dict, completed: tuple[ModelResponseStream, ...] = ()
 ) -> web.StreamResponse:
     downstream = web.StreamResponse(headers={**reply_headers(upstream), "Content-Type": "text/event-stream"})
+    chunks = ChatChunks(upstream, completed)
     iterator = LiteLLMCompletionStreamingIterator(
         model=data["model"],
-        litellm_custom_stream_wrapper=ChatChunks(upstream, completed),
+        litellm_custom_stream_wrapper=chunks,
         request_input=data["input"],
         responses_api_request=data,
         custom_llm_provider="custom_openai",
     )
     await downstream.prepare(request)
+    staged: Final[list[dict]] = []
+    sequence = 0
+
+    async def send(event: dict) -> None:
+        nonlocal sequence
+        sequence += 1
+        line = json.dumps(
+            {**event, "sequence_number": sequence}, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+        await downstream.write(f"event: {event['type']}\ndata: {line}\n\n".encode())
+
+    async def fail(code: str, message: str) -> None:
+        reason = {"code": code, "message": message}
+        await send({"type": "response.failed", "response": {"status": "failed", "error": reason}})
+
     try:
         async for event in iterator:
-            outgoing: Final = (
-                event.model_copy(update={"item": event.item.model_copy(update={"summary": []})})
-                if isinstance(event, OutputItemAddedEvent)
-                and getattr(event.item, "type", None) == "reasoning"
-                and getattr(event.item, "summary", None) is None
-                else event
-            )
-            await downstream.write(
-                f"event: {outgoing.type}\ndata: {outgoing.model_dump_json(exclude_none=True)}\n\n".encode()
-            )
+            outgoing = event.model_dump(mode="json", exclude_none=True)
+            kind = outgoing["type"]
+            if kind == "response.output_item.added" and outgoing["item"]["type"] == "reasoning":
+                outgoing["item"].setdefault("summary", [])
+            if kind.endswith(".done"):
+                staged.append(outgoing)
+                continue
+            if kind in ("response.completed", "response.incomplete"):
+                response = checked_response(outgoing["response"], chunks.finish)
+                outgoing["response"] = response
+                if (kind == "response.incomplete") != (chunks.finish == "length"):
+                    raise InvalidCompletion("Chat Completions and Responses disagree about completion.")
+                if kind == "response.completed":
+                    for done in committed_events(staged, response):
+                        await send(done)
+                await send(outgoing)
+                return downstream
+            await send(outgoing)
+        raise InvalidCompletion("Chat Completions ended before completion.")
+    except InvalidCompletion as exc:
+        await fail("webos_invalid_completion", str(exc))
     except (ClientError, TimeoutError, ValueError, IndexError, KeyError, TypeError):
-        await downstream.write(
-            b'event: error\ndata: {"type":"error","code":"upstream_error","message":"Incomplete upstream response."}\n\n'
-        )
+        await fail("upstream_error", "The Chat Completions stream was interrupted before the reply finished.")
     finally:
         await iterator.aclose()
     return downstream
@@ -308,7 +359,7 @@ def application(gateway: str = GATEWAY) -> web.Application:
         async with app[CLIENT].get(gateway + "/models", headers=headers, allow_redirects=False) as models:
             if models.status != 200:
                 return await passthrough(models)
-            aliases = {m["id"] for m in (await models.json())["data"]}
+            catalog = {m["id"]: m.get("webos", {}) for m in (await models.json())["data"]}
         if request.content_type != "application/json" or request.headers.get("Content-Encoding"):
             return error(400, "Provide uncompressed JSON.")
         if request.content_length is not None and request.content_length > LIMIT:
@@ -320,7 +371,9 @@ def application(gateway: str = GATEWAY) -> web.Application:
             data = json.loads(raw)
             del raw
             limits = json.loads(request.headers.get("X-Qcodex-Output-Limits", "{}"))
-            chat, output = await asyncio.to_thread(translate, data, aliases, limits)
+            model = data.get("model") if isinstance(data, dict) else None
+            efforts = tuple(catalog.get(model, {}).get("reasoning_efforts", ()))
+            chat, output = await asyncio.to_thread(translate, data, set(catalog), limits, efforts)
             wire = json.dumps(chat, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         except web.HTTPRequestEntityTooLarge:
             return error(413, limit_error)
@@ -331,8 +384,11 @@ def application(gateway: str = GATEWAY) -> web.Application:
         del chat
         metadata = data.get("client_metadata")
         if isinstance(metadata, dict):
-            for field, header in (("thread_id", "X-WebOS-QCodex-Thread"), ("turn_id", "X-WebOS-QCodex-Turn"),
-                                  ("webos_goal_id", "X-WebOS-QCodex-Goal")):
+            for field, header in (
+                ("thread_id", "X-WebOS-QCodex-Thread"),
+                ("turn_id", "X-WebOS-QCodex-Turn"),
+                ("webos_goal_id", "X-WebOS-QCodex-Goal"),
+            ):
                 value = metadata.get(field)
                 if isinstance(value, str):
                     try:
@@ -344,8 +400,11 @@ def application(gateway: str = GATEWAY) -> web.Application:
             if "X-WebOS-QCodex-Turn" not in headers:
                 headers.pop("X-WebOS-QCodex-Goal", None)
             else:
-                parent = fork_parent(metadata.get("x-codex-turn-metadata"), headers["X-WebOS-QCodex-Thread"],
-                                     headers["X-WebOS-QCodex-Turn"])
+                parent = fork_parent(
+                    metadata.get("x-codex-turn-metadata"),
+                    headers["X-WebOS-QCodex-Thread"],
+                    headers["X-WebOS-QCodex-Turn"],
+                )
                 if parent is not None:
                     headers["X-WebOS-QCodex-Fork-Parent"] = parent
         for name in ("X-Forwarded-For", "Idempotency-Key"):
@@ -379,11 +438,15 @@ def application(gateway: str = GATEWAY) -> web.Application:
             response = Translation.transform_chat_completion_response_to_responses_api_response(
                 request_input=data["input"], responses_api_request=data, chat_completion_response=answer
             )
-            return web.Response(
-                text=response.model_dump_json(exclude_none=True),
-                content_type="application/json",
-                headers=reply_headers(upstream),
-            )
+            try:
+                result = checked_response(
+                    response.model_dump(mode="json", exclude_none=True), answer["choices"][0]["finish_reason"]
+                )
+            except InvalidCompletion as exc:
+                failure = error(502, str(exc))
+                failure.headers.update(reply_headers(upstream))
+                return failure
+            return web.json_response(result, headers=reply_headers(upstream))
 
     @web.middleware
     async def availability(request, handler):

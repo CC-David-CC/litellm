@@ -1,0 +1,235 @@
+"""Exercise Responses round trips through a local Chat Completions endpoint."""
+
+import copy
+import json
+import unittest
+from typing import Final
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from bridge import application, translate
+
+MODELS: Final = ("qwen4-llm-49-gpu", "nemochonk-llm-60-gpu")
+USER: Final = {"role": "user", "content": "Check a sample"}
+NOTE: Final = {"reasoning_content": "Check the fixture."}
+ANSWER: Final = {"content": "Ready"}
+
+
+def call(n: int, args: str = "{}") -> dict:
+    return {"index": n, "id": f"call_{n}", "type": "function", "function": {"name": "read", "arguments": args}}
+
+
+def result(n: int) -> dict:
+    return {"type": "function_call_output", "call_id": f"call_{n}", "output": "one\x00two"}
+
+
+class ConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.requests = []
+        self.deltas = [ANSWER]
+        self.finish = "stop"
+        self.end = True
+        self.busy = False
+
+        async def models(_: web.Request) -> web.Response:
+            return web.json_response({"data": [{"id": model} for model in MODELS]})
+
+        async def chat(request: web.Request) -> web.StreamResponse:
+            body = await request.json()
+            self.requests.append(body)
+            if self.busy:
+                return web.json_response({"error": {"code": "tier_busy"}}, status=429, headers={"Retry-After": "2"})
+            base = {"id": "chatcmpl-fixture", "model": body["model"], "created": 1}
+            if not body.get("stream"):
+                message = {"role": "assistant", "content": None}
+                for delta in self.deltas:
+                    message.update(delta)
+                choice = {"index": 0, "message": message, "finish_reason": self.finish}
+                return web.json_response({**base, "object": "chat.completion", "choices": [choice]})
+            stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await stream.prepare(request)
+            for delta in [{"role": "assistant"}, *self.deltas, {}]:
+                choice = {"index": 0, "delta": delta, "finish_reason": None if delta else self.finish}
+                chunk = {**base, "object": "chat.completion.chunk", "choices": [choice]}
+                await stream.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+            if self.end:
+                await stream.write(b"data: [DONE]\n\n")
+            return stream
+
+        gateway = web.Application()
+        gateway.router.add_get("/v1/models", models)
+        gateway.router.add_post("/v1/chat/completions", chat)
+        backend = TestServer(gateway)
+        await backend.start_server()
+        self.addAsyncCleanup(backend.close)
+        self.client = TestClient(TestServer(application(str(backend.make_url("/v1")))))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def post(self, model: str, history: list, stream: bool = True) -> tuple[int, dict, dict | list]:
+        async with self.client.post(
+            "/v1/responses",
+            json={"model": model, "input": history, "stream": stream},
+            headers={"Authorization": "Bearer fixture"},
+        ) as response:
+            if response.content_type == "text/event-stream":
+                body = [
+                    json.loads(line[5:]) for line in (await response.text()).splitlines() if line.startswith("data:")
+                ]
+            else:
+                body = await response.json()
+            return response.status, dict(response.headers), body
+
+    async def test_round_trip_and_switch_models(self) -> None:
+        for origin, target in (MODELS, MODELS[::-1]):
+            for stream in (True, False):
+                for parts, kinds in (
+                    ([ANSWER], ["message"]),
+                    ([NOTE], ["reasoning"]),
+                    ([NOTE, ANSWER], ["reasoning", "message"]),
+                    ([{"tool_calls": [call(0)]}], ["function_call"]),
+                    (
+                        [NOTE, ANSWER, {"tool_calls": [call(0), call(1)]}],
+                        ["reasoning", "message", "function_call", "function_call"],
+                    ),
+                ):
+                    with self.subTest(model=origin, stream=stream, kinds=kinds):
+                        self.deltas = parts
+                        count = kinds.count("function_call")
+                        self.finish = "tool_calls" if count else "stop"
+                        code, _, data = await self.post(origin, [USER], stream)
+                        self.assertEqual(code, 200)
+                        if stream:
+                            self.assertEqual(data[-1]["type"], "response.completed")
+                            output = data[-1]["response"]["output"]
+                            committed = [e["item"] for e in data if e["type"] == "response.output_item.done"]
+                            self.assertEqual(committed, output)
+                        else:
+                            output = data["output"]
+                        self.assertEqual([i["type"] for i in output], kinds)
+                        if "reasoning" in kinds:
+                            self.assertEqual(output[0]["summary"][0]["text"], NOTE["reasoning_content"])
+                        history = [USER, *output, *[result(i) for i in reversed(range(count))], USER]
+                        original = copy.deepcopy(history)
+                        chat, _ = translate({"model": target, "input": history}, set(MODELS), {})
+                        self.assertEqual(history, original)
+                        self.assertEqual(chat["model"], target)
+                        assistant = chat["messages"][1]
+                        if "reasoning" in kinds:
+                            self.assertEqual(assistant["reasoning_content"], NOTE["reasoning_content"])
+                        if "message" in kinds:
+                            self.assertIn(ANSWER["content"], str(assistant["content"]))
+                        self.assertEqual(
+                            [c["id"] for c in assistant.get("tool_calls", [])], [f"call_{i}" for i in range(count)]
+                        )
+                        for i, item in enumerate(chat["messages"][2:-1]):
+                            self.assertEqual(item["tool_call_id"], f"call_{count - 1 - i}")
+                            self.assertEqual(item["content"], r"one\x00two")
+
+    async def test_saved_binary_results_survive_another_turn_without_mutation(self) -> None:
+        for model, size, offsets in ((MODELS[0], 368, (149, 288, 351)), (MODELS[1], 36071, (35151, 35290, 35353))):
+            output = "".join("\x00" if i in offsets else "x" for i in range(size))
+            function = {"type": "function_call", "name": "read", "arguments": "{}", "call_id": "call_0"}
+            for retry in (False, True):
+                history = [USER, function, {**result(0), "output": output}]
+                if retry:
+                    history.append({"role": "user", "content": "Continue"})
+                original = copy.deepcopy(history)
+                code, _, events = await self.post(model, history)
+                self.assertEqual((code, events[-1]["type"]), (200, "response.completed"))
+                tool = self.requests[-1]["messages"][2]
+                self.assertEqual(tool["content"], output.replace("\x00", r"\x00"))
+                self.assertEqual(history, original)
+
+    async def test_fragmented_parallel_calls_commit_in_order(self) -> None:
+        self.deltas = [
+            NOTE,
+            {"tool_calls": [call(0, '{"n":'), call(1, '{"n":')]},
+            {"tool_calls": [{"index": i, "function": {"arguments": str(i) + "}"}} for i in (1, 0)]},
+        ]
+        self.finish = "tool_calls"
+        for model in MODELS:
+            _, _, events = await self.post(model, [USER])
+            self.assertEqual(events[-1]["type"], "response.completed")
+            self.assertEqual([e["sequence_number"] for e in events], list(range(1, len(events) + 1)))
+            items = [e["item"] for e in events if e["type"] == "response.output_item.done"]
+            self.assertEqual(events[-1]["response"]["output"], items)
+            self.assertEqual(
+                [(c["call_id"], json.loads(c["arguments"])) for c in items[1:]],
+                [("call_0", {"n": 0}), ("call_1", {"n": 1})],
+            )
+
+    async def test_interruptions_never_commit_a_partial_item(self) -> None:
+        partial = {"tool_calls": [call(0, '{"path":')]}
+        for model in MODELS:
+            for parts, finish, end in (
+                ([NOTE, ANSWER], None, False),
+                ([NOTE, ANSWER], "stop", False),
+                ([NOTE, ANSWER], None, True),
+                ([partial], None, False),
+                ([partial], "tool_calls", True),
+                ([{"tool_calls": [call(0), call(1, "{")]}], "tool_calls", True),
+                ([ANSWER], "tool_calls", True),
+                ([partial], "length", True),
+            ):
+                with self.subTest(model=model, finish=finish, end=end, parts=parts):
+                    self.deltas, self.finish, self.end = parts, finish, end
+                    code, _, events = await self.post(model, [USER])
+                    self.assertEqual(code, 200)
+                    self.assertFalse(
+                        any(
+                            e["type"]
+                            in (
+                                "response.output_item.done",
+                                "response.completed",
+                                "response.function_call_arguments.done",
+                            )
+                            for e in events
+                        )
+                    )
+                    if finish == "length":
+                        self.assertEqual(events[-1]["type"], "response.incomplete")
+                        self.assertTrue(all(i["status"] == "incomplete" for i in events[-1]["response"]["output"]))
+                    else:
+                        self.assertEqual(events[-1]["type"], "response.failed")
+                        error = events[-1]["response"]["error"]
+                        if finish == "tool_calls" and parts[-1].get("tool_calls"):
+                            self.assertEqual(error["code"], "webos_invalid_completion")
+                            self.assertIn("function_call.arguments", error["message"])
+
+    async def test_bad_history_is_indexed_before_admission(self) -> None:
+        function = {"type": "function_call", "name": "read", "arguments": "{}", "call_id": "call_0"}
+        for model in MODELS:
+            for items, path in (
+                ([{"role": "assistant", "content": None}], "input[1].message.content"),
+                ([{"role": "user", "content": "a\x00b"}], "input[1].message.content"),
+                ([{**function, "arguments": None}, result(0)], "input[1].function_call.arguments"),
+                ([{**function, "status": "incomplete"}, result(0)], "input[1].function_call.status"),
+                ([function, {**result(0), "output": None}], "input[2].function_call_output.output"),
+                ([function, function, result(0)], "input[2].function_call.call_id"),
+                ([result(0)], "input[1].function_call_output.call_id"),
+                ([function], "input[1].function_call.call_id"),
+                (
+                    [{"type": "reasoning", "summary": [{"type": "summary_text", "text": None}]}],
+                    "input[1].reasoning.summary[0].text",
+                ),
+            ):
+                with self.subTest(model=model, path=path):
+                    code, _, data = await self.post(model, [USER, *items])
+                    self.assertEqual(code, 400)
+                    self.assertEqual(data["error"]["code"], "webos_invalid_request")
+                    self.assertIn("Responses", data["error"]["message"])
+                    self.assertIn(path, data["error"]["message"])
+        self.assertEqual(self.requests, [])
+
+    async def test_429_is_uncommitted_and_can_be_retried_by_the_caller(self) -> None:
+        for model in MODELS:
+            self.requests.clear()
+            self.busy = True
+            code, headers, busy = await self.post(model, [USER])
+            self.assertEqual((code, headers["Retry-After"], busy["error"]["code"]), (429, "2", "tier_busy"))
+            self.assertEqual(len(self.requests), 1)
+            self.busy = False
+            code, _, events = await self.post(model, [USER])
+            self.assertEqual((code, events[-1]["type"]), (200, "response.completed"))
+            self.assertEqual(self.requests[0], self.requests[1])

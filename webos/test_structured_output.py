@@ -8,6 +8,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from bridge import application
 
 MODEL = "qwen4-llm-49-gpu"
+NEMO = "nemochonk-llm-60-gpu"
 TITLE = {
     "type": "object",
     "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 36}},
@@ -32,7 +33,8 @@ class StructuredTests(unittest.IsolatedAsyncioTestCase):
         async def models(request: web.Request) -> web.Response:
             if request.headers.get("Authorization") != "Bearer fixture":
                 return web.json_response({}, status=401)
-            return web.json_response({"data": [{"id": MODEL}]})
+            limited = {"id": NEMO, "webos": {"reasoning_efforts": ["low", "high", "max"]}}
+            return web.json_response({"data": [{"id": MODEL}, limited]})
 
         async def complete(request: web.Request) -> web.StreamResponse:
             data = await request.json()
@@ -128,6 +130,47 @@ class StructuredTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["usage"]["input_tokens"], 17)
                 self.assertEqual(result["usage"]["output_tokens"], 8)
 
+    async def test_nemo_title_uses_supported_effort_only_for_native_title(self) -> None:
+        custom = {"format": {"type": "json_schema", "name": "other", "strict": True, "schema": TITLE}}
+        for model, effort, options, expected in (
+            (NEMO, "none", {}, "low"),
+            (NEMO, "off", {}, "low"),
+            (NEMO, "high", {}, "high"),
+            (NEMO, "none", {"text": custom}, "off"),
+            (MODEL, "none", {}, "off"),
+        ):
+            with self.subTest(model=model, effort=effort, expected=expected):
+                self.calls.clear()
+                response = await self.post(False, model=model, reasoning={"effort": effort}, **options)
+                self.assertEqual(response.status, 200)
+                await response.read()
+                ((_, payload),) = self.calls
+                self.assertEqual(payload["model"], model)
+                self.assertEqual(payload["reasoning_effort"], expected)
+
+    async def test_recap_next_action_is_required_but_may_be_null(self) -> None:
+        recap = {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "minLength": 1, "maxLength": 700},
+                "next_action": {"type": ["string", "null"], "maxLength": 200},
+            },
+            "required": ["summary", "next_action"],
+            "additionalProperties": False,
+        }
+        for stream, action in ((True, None), (False, "Review results")):
+            self.result = json.dumps({"summary": "Tests passed", "next_action": action})
+            result = await self.completed(await self.post(stream, recap, tools=[]), stream)
+            self.assertEqual(json.loads(result["output"][0]["content"][0]["text"]), json.loads(self.result))
+        for extra in ({}, {"next_action": 42}, {"next_action": "a" * 201}):
+            self.result = json.dumps({"summary": "Tests passed", **extra})
+            self.assertEqual((await self.post(False, recap, tools=[])).status, 502)
+        self.assertEqual(len(self.calls), 5)
+        self.result = json.dumps({"summary": "Checked", "next_action": None})
+        response = await self.post(False, recap, model=NEMO, reasoning={"effort": "none"})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.calls[-1][1]["reasoning_effort"], "low")
+
     async def test_real_client_function_stays_a_function(self) -> None:
         self.function = READ["name"]
         self.result = '{"path":"draft.txt"}'
@@ -172,6 +215,8 @@ class StructuredTests(unittest.IsolatedAsyncioTestCase):
             [],
             {},
             dict(TITLE, required=[]),
+            dict(TITLE, properties={"title": {"type": ["string", "number"]}}),
+            dict(TITLE, properties={"title": {"type": ["string", "null"], "pattern": ".*"}}),
             dict(TITLE, additionalProperties=True),
             dict(TITLE, **{"$ref": "#"}),
             dict(TITLE, properties={"title": {"type": "string", "pattern": ".*"}}),
