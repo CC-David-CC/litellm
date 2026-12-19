@@ -9,7 +9,16 @@ from typing import Final
 from uuid import UUID
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, DummyCookieJar, web
-from conversation import InvalidCompletion, InvalidRequest, check_history, checked_response, committed_events
+from conversation import (
+    InvalidCompletion,
+    InvalidRequest,
+    check_projection,
+    check_provider_fields,
+    checked_answer,
+    checked_input,
+    checked_response,
+    committed_events,
+)
 from litellm.responses.litellm_completion_transformation.streaming_iterator import LiteLLMCompletionStreamingIterator
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig as Translation,
@@ -160,7 +169,7 @@ def translate(
     tools = data.get("tools", [])
     if not isinstance(tools, list) or not all(client_tool(t) for t in tools):
         raise InvalidRequest("Only client-executed function tools are supported.")
-    check_history(data["input"])
+    history = checked_input(data["input"])
     reasoning = data.get("reasoning") or {}
     if (
         not isinstance(reasoning, dict)
@@ -185,13 +194,14 @@ def translate(
     }
     chat = Translation.transform_responses_api_request_to_chat_completion_request(
         model=data["model"],
-        input=data["input"],
+        input=history,
         responses_api_request=options,
         stream=data.get("stream", False),
         custom_llm_provider="custom_openai",
     )
     chat.pop("custom_llm_provider", None)
     chat["messages"] = order_tool_results(chat["messages"])
+    check_projection(chat["messages"])
     if (
         not isinstance(limits, dict)
         or limits.keys() - aliases
@@ -244,14 +254,25 @@ class ChatChunks:
                     raise InvalidCompletion("Chat Completions ended without a finish reason.")
                 return
             chunk = json.loads(payload)
+            if not isinstance(chunk, dict):
+                raise InvalidCompletion("Chat Completions stream requires an object per event.")
             if "error" in chunk:
                 raise ValueError("Upstream stream failed.")
             choices = chunk.get("choices")
+            if not isinstance(choices, list):
+                raise InvalidCompletion("Chat Completions stream is missing its choices.")
             if choices:
-                if self.finish or len(choices) != 1:
+                if self.finish or len(choices) != 1 or not isinstance(choices[0], dict):
                     raise InvalidCompletion("Chat Completions returned an unexpected choice.")
+                delta = choices[0].get("delta")
+                if not isinstance(delta, dict):
+                    raise InvalidCompletion("Chat Completions assistant.delta requires an object.")
+                check_provider_fields(delta, delta=True)
                 self.finish = choices[0].get("finish_reason") or ""
-            yield ModelResponseStream(**chunk)
+            try:
+                yield ModelResponseStream(**chunk)
+            except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+                raise InvalidCompletion("Invalid Chat Completions assistant.delta.") from exc
         raise ValueError("Upstream stream ended before completion.")
 
     def __anext__(self):
@@ -435,15 +456,19 @@ def application(gateway: str = GATEWAY) -> web.Application:
                     return await send_stream(request, upstream, data, chunks)
             else:
                 answer = await upstream.json()
-            response = Translation.transform_chat_completion_response_to_responses_api_response(
-                request_input=data["input"], responses_api_request=data, chat_completion_response=answer
-            )
             try:
+                answer = checked_answer(answer)
+                response = Translation.transform_chat_completion_response_to_responses_api_response(
+                    request_input=data["input"], responses_api_request=data, chat_completion_response=answer
+                )
                 result = checked_response(
                     response.model_dump(mode="json", exclude_none=True), answer["choices"][0]["finish_reason"]
                 )
-            except InvalidCompletion as exc:
-                failure = error(502, str(exc))
+            except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+                message = (
+                    str(exc) if isinstance(exc, InvalidCompletion) else "Invalid Chat Completions assistant reply."
+                )
+                failure = error(502, message)
                 failure.headers.update(reply_headers(upstream))
                 return failure
             return web.json_response(result, headers=reply_headers(upstream))

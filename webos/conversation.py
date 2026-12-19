@@ -53,6 +53,12 @@ def _parts(value: object, path: str, *, result: bool = False, reasoning: bool = 
             _reject(field, "has an unsupported content part")
 
 
+def _has_text(content: object) -> bool:
+    return (isinstance(content, str) and bool(content)) or (
+        isinstance(content, list) and any(isinstance(part, dict) and part.get("text") for part in content)
+    )
+
+
 def _call_id(value: object) -> bool:
     return (
         isinstance(value, str)
@@ -63,12 +69,26 @@ def _call_id(value: object) -> bool:
     )
 
 
-def check_history(history: str | list) -> None:
+def _reasoning_for_translation(item: dict, path: str) -> dict:
+    # LiteLLM prefers content to summary. Keep both when a saved item contains both fields.
+    texts: list[str] = []
+    for key in ("summary", "content"):
+        parts = item.get(key)
+        if parts is not None:
+            _parts(parts, f"{path}.{key}", reasoning=True)
+            texts.extend([parts] if isinstance(parts, str) else [part["text"] for part in parts])
+    if not any(text.strip() for text in texts):
+        _reject(path, "has no reasoning text")
+    return {**item, "summary": [], "content": "\n".join(texts)}
+
+
+def checked_input(history: str | list) -> str | list:
     if isinstance(history, str):
         _text(history, "input")
-        return
+        return history
     if len(history) > 4096:
         raise InvalidRequest("Supply up to 4096 Responses input items.")
+    projected = list(history)
     pending: Final[dict[str, str]] = {}
     for index, item in enumerate(history):
         if not isinstance(item, dict):
@@ -85,14 +105,12 @@ def check_history(history: str | list) -> None:
             if item.get("role") not in ("system", "developer", "user", "assistant"):
                 _reject(f"{path}.role", "is unsupported")
             _parts(item.get("content"), f"{path}.content")
+            if item["role"] == "assistant" and not _has_text(item["content"]):
+                _reject(f"{path}.content", "is an empty assistant message")
         elif kind == "reasoning":
             if item.get("encrypted_content"):
                 _reject(f"{path}.encrypted_content", "cannot be serialized to Chat Completions")
-            for key in ("summary", "content"):
-                if item.get(key) is not None:
-                    _parts(item[key], f"{path}.{key}", reasoning=True)
-            if not item.get("summary") and not item.get("content"):
-                _reject(path, "has no reasoning text")
+            projected[index] = _reasoning_for_translation(item, path)
         else:
             call_id = item.get("call_id")
             if not _call_id(call_id):
@@ -112,6 +130,53 @@ def check_history(history: str | list) -> None:
                 del pending[call_id]
     if pending:
         _reject(f"{next(iter(pending.values()))}.call_id", "is missing its tool result")
+    return projected
+
+
+def check_projection(messages: list) -> None:
+    for index, message in enumerate(messages):
+        if message["role"] == "assistant" and not (
+            _has_text(message.get("content")) or message.get("tool_calls") or message.get("reasoning_content")
+        ):
+            raise InvalidRequest(f"Chat Completions messages[{index}].assistant has no text, reasoning or tool calls.")
+
+
+def check_provider_fields(message: dict, *, delta: bool = False) -> None:
+    path = "assistant.delta" if delta else "assistant"
+    for key in ("content", "reasoning_content"):
+        value = message.get(key)
+        if value is not None and (not isinstance(value, str) or "\x00" in value):
+            raise InvalidCompletion(f"Chat Completions {path}.{key} requires text without zero bytes or null.")
+    tools = message.get("tool_calls")
+    if tools is not None:
+        if not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools):
+            raise InvalidCompletion(f"Chat Completions {path}.tool_calls requires an array of calls.")
+        for tool in tools:
+            if delta and (type(tool.get("index")) is not int or not 0 <= tool["index"] < 128):
+                raise InvalidCompletion("Chat Completions assistant.delta.tool_calls has an invalid index.")
+            function = tool.get("function")
+            if function is not None and not isinstance(function, dict):
+                raise InvalidCompletion(f"Chat Completions {path}.tool_calls has an invalid function.")
+
+
+def checked_answer(answer: dict) -> dict:
+    """Validate the provider envelope before LiteLLM converts it into typed items."""
+    choices = answer.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        raise InvalidCompletion("Chat Completions requires one assistant choice.")
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        raise InvalidCompletion("Chat Completions choice is missing its assistant message.")
+    check_provider_fields(message)
+    content = message.get("content")
+    if not content and choice.get("finish_reason") != "length":
+        if not (message.get("tool_calls") or message.get("reasoning_content")):
+            raise InvalidCompletion("Chat Completions assistant has no text, reasoning or tool calls.")
+        if content == "":
+            # Do not turn an empty string alongside a tool or reasoning into a separate message.
+            return {**answer, "choices": [{**choice, "message": {**message, "content": None}}]}
+    return answer
 
 
 def _completed_call(item: dict, seen: set[str]) -> None:

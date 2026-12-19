@@ -26,6 +26,7 @@ def result(n: int) -> dict:
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.requests = []
+        self.callers = []
         self.deltas = [ANSWER]
         self.finish = "stop"
         self.end = True
@@ -36,6 +37,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
         async def chat(request: web.Request) -> web.StreamResponse:
             body = await request.json()
+            self.callers.append(request.headers["Authorization"])
             self.requests.append(body)
             if self.busy:
                 return web.json_response({"error": {"code": "tier_busy"}}, status=429, headers={"Retry-After": "2"})
@@ -66,11 +68,13 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
-    async def post(self, model: str, history: list, stream: bool = True) -> tuple[int, dict, dict | list]:
+    async def post(
+        self, model: str, history: list, stream: bool = True, caller: str = "fixture"
+    ) -> tuple[int, dict, dict | list]:
         async with self.client.post(
             "/v1/responses",
             json={"model": model, "input": history, "stream": stream},
-            headers={"Authorization": "Bearer fixture"},
+            headers={"Authorization": "Bearer " + caller},
         ) as response:
             if response.content_type == "text/event-stream":
                 body = [
@@ -141,6 +145,87 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tool["content"], output.replace("\x00", r"\x00"))
                 self.assertEqual(history, original)
 
+    def test_reasoning_summary_and_content_remain_available_after_switch(self) -> None:
+        history = [
+            USER,
+            {"type": "reasoning", "summary": "first"},
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "second"}],
+                "content": [{"type": "reasoning_text", "text": "third"}],
+            },
+            {"role": "assistant", "content": "Answer"},
+            USER,
+        ]
+        frozen = copy.deepcopy(history)
+        for model in MODELS:
+            chat, _ = translate({"model": model, "input": history}, set(MODELS), {})
+            self.assertEqual(chat["messages"][1]["reasoning_content"].splitlines(), ["first", "second", "third"])
+            self.assertEqual(history, frozen)
+
+    async def test_same_history_has_no_provider_or_key_state(self) -> None:
+        history = [
+            USER,
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Read it"}]},
+            {"type": "function_call", "call_id": "call_0", "name": "read", "arguments": "{}"},
+            result(0),
+            USER,
+        ]
+        frozen = copy.deepcopy(history)
+        for model in (*MODELS, MODELS[0]):
+            for caller in ("first", "second"):
+                code, _, events = await self.post(model, history, caller=caller)
+                self.assertEqual((code, events[-1]["type"]), (200, "response.completed"))
+                self.assertEqual(self.callers[-1], "Bearer " + caller)
+                self.assertEqual(self.requests[-1]["model"], model)
+                self.assertEqual(self.requests[-1]["messages"], self.requests[0]["messages"])
+        self.assertEqual(history, frozen)
+
+    async def test_chat_completion_content_variants(self) -> None:
+        for model in MODELS:
+            for content, extras, expected in (
+                ("Hello", {}, ["message"]),
+                (None, {"tool_calls": [call(0)]}, ["function_call"]),
+                (None, NOTE, ["reasoning"]),
+                (None, {}, []),
+                ("", {}, []),
+                ("", {**NOTE, "tool_calls": [call(0)]}, ["reasoning", "function_call"]),
+                ("left\x00right", {}, []),
+                (None, {"reasoning_content": "note\x00end"}, []),
+                ({}, {}, []),
+                ([], {}, []),
+                ("Ready", {**NOTE, "tool_calls": [call(0)]}, ["reasoning", "message", "function_call"]),
+            ):
+                with self.subTest(model=model, content=content, expected=expected):
+                    self.deltas = [{"content": content, **extras}]
+                    self.finish = "tool_calls" if "tool_calls" in extras else "stop"
+                    code, _, data = await self.post(model, [USER], False)
+                    if not expected:
+                        self.assertEqual(code, 502)
+                        self.assertEqual(data["error"]["code"], "webos_invalid_completion")
+                    else:
+                        self.assertEqual(code, 200)
+                        self.assertEqual([item["type"] for item in data["output"]], expected)
+                    code, _, events = await self.post(model, [USER])
+                    self.assertEqual(code, 200)
+                    if not expected:
+                        self.assertEqual(events[-1]["type"], "response.failed")
+                        self.assertEqual(events[-1]["response"]["error"]["code"], "webos_invalid_completion")
+                        self.assertFalse(any(e["type"].endswith(".done") for e in events))
+                    else:
+                        self.assertEqual(events[-1]["type"], "response.completed")
+                        self.assertEqual([item["type"] for item in events[-1]["response"]["output"]], expected)
+
+    async def test_malformed_delta_fails_before_committing(self) -> None:
+        for delta in (None, "partial", {"tool_calls": "partial"}, {"reasoning_content": []}):
+            self.deltas = [NOTE, delta]
+            for model in MODELS:
+                with self.subTest(delta=delta, model=model):
+                    _, _, events = await self.post(model, [USER])
+                    self.assertEqual(events[-1]["type"], "response.failed")
+                    self.assertEqual(events[-1]["response"]["error"]["code"], "webos_invalid_completion")
+                    self.assertFalse(any(event["type"].endswith(".done") for event in events))
+
     async def test_fragmented_parallel_calls_commit_in_order(self) -> None:
         self.deltas = [
             NOTE,
@@ -202,6 +287,8 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         for model in MODELS:
             for items, path in (
                 ([{"role": "assistant", "content": None}], "input[1].message.content"),
+                ([{"role": "assistant", "content": []}], "input[1].message.content"),
+                ([{"role": "assistant", "content": ""}], "input[1].message.content"),
                 ([{"role": "user", "content": "a\x00b"}], "input[1].message.content"),
                 ([{**function, "arguments": None}, result(0)], "input[1].function_call.arguments"),
                 ([{**function, "status": "incomplete"}, result(0)], "input[1].function_call.status"),
