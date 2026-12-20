@@ -3,7 +3,7 @@ import json
 import unittest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from bridge import application, gateway_url
+from bridge import InvalidRequest, application, gateway_url, translate
 
 
 class GatewayAddress(unittest.TestCase):
@@ -12,6 +12,23 @@ class GatewayAddress(unittest.TestCase):
         for port in ("0", "80", "65536", "38555@other", "38555/x", "1.2", "", " 9999"):
             with self.assertRaises(ValueError):
                 gateway_url(port)
+
+
+class ReplyWindow(unittest.TestCase):
+    def test_default_upper_bound_and_explicit_reply_budget(self):
+        payload = {"model": "sample", "input": "Hello"}
+        for limit in (1, 32768, 32769, 400000):
+            with self.subTest(limit=limit):
+                chat, _ = translate(payload, {"sample"}, {"sample": limit})
+                self.assertEqual(chat["max_tokens"], limit)
+        chat, _ = translate(dict(payload, max_output_tokens=97), {"sample"}, {"sample": 400000})
+        self.assertEqual(chat["max_tokens"], 97)
+
+    def test_bad_per_model_budgets_are_rejected_before_admission(self):
+        payload = {"model": "sample", "input": "Hello"}
+        for value in (True, 0, -1, "400000", 400001, None):
+            with self.subTest(value=value), self.assertRaisesRegex(InvalidRequest, "per-model output limit"):
+                translate(payload, {"sample"}, {"sample": value})
 
 
 class CallerTests(unittest.IsolatedAsyncioTestCase):

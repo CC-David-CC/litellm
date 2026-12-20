@@ -206,7 +206,7 @@ def translate(
     if (
         not isinstance(limits, dict)
         or limits.keys() - aliases
-        or any(type(limit) is not int or not 1 <= limit <= 32768 for limit in limits.values())
+        or any(type(limit) is not int or not 1 <= limit <= 400000 for limit in limits.values())
     ):
         raise InvalidRequest("Invalid per-model output limit.")
     if "max_tokens" not in chat and data["model"] in limits:
@@ -368,7 +368,7 @@ def application(gateway: str = GATEWAY) -> web.Application:
 
     async def client_lifecycle(app):
         async with ClientSession(
-            timeout=ClientTimeout(total=920, connect=5, sock_read=905),
+            timeout=ClientTimeout(total=None, connect=5, sock_read=800020),
             cookie_jar=DummyCookieJar(),
             read_bufsize=1024 * 1024,
         ) as client:

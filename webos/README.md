@@ -8,7 +8,7 @@ The service accepts stateless `POST /v1/responses` through Caddy and uses the Li
 
 For each request, the bridge uses the caller’s bearer for free model discovery, then for a single translated Chat Completions call. The gateway derives the owner and key ID from the credential. Caddy overwrites the forwarded IP with the address from its trusted ingress. The bridge forwards that address and the idempotency key on the model call, and returns the gateway request ID. When QCodex supplies thread and turn UUIDs, the bridge forwards them to the gateway for account-scoped worker placement. Successful responses include the verified worker group when the gateway identified the deployment. The raw bearer lives in request memory. The service has no access log, transcript database, shared customer credential or request retries. Tool definitions describe functions executed by the client.
 
-Send conversation history inline with `store: false`. This route supports text, embedded images on vision tiers, client-side tools, mapped reasoning levels and SSE. Stateful response lookup, hosted tools and WebSockets are outside this route. The normal WebOS account transcript policy applies to model requests. The request header `X-Qcodex-Output-Limits` optionally supplies per-model upper limits selected in Qcodex. An explicit `max_output_tokens` takes precedence.
+Send conversation history inline with `store: false`. This route supports text, embedded images on vision tiers, client-side tools, mapped reasoning levels and SSE. Stateful response lookup, hosted tools and WebSockets are outside this route. The normal WebOS account transcript policy applies to model requests. The request header `X-Qcodex-Output-Limits` optionally supplies per-model upper limits selected in Qcodex. An explicit `max_output_tokens` takes precedence. A per-model upper limit can be 1 through 400,000 tokens. The input and generated output share the model’s context window. The worker and billing gateway determine how much of the requested output can fit.
 
 ## Continuing a conversation
 
@@ -24,7 +24,7 @@ WebOS uses HTTP 429 with `account_busy` for occupied account slots and `tier_bus
 
 ## Starting a goal
 
-Use `/goal` followed by the work you want done. A saved goal can be reopened with `qcodex resume`. Check its status with `/goal` and use `/goal resume` if it is paused. If an earlier attempt reported that a call ID was required, keep the existing conversation.
+Use `/goal` followed by the work you want done. A saved goal can be reopened with `qcodex resume`. Check its status with `/goal` and use `/goal resume` if it is paused or stalled. If an earlier attempt reported that a call ID was required, keep the existing conversation.
 
 The native goal extension sends `agent.goal_objective` as named, untrusted context. This is a Responses `function_call_output` with an agent namespace, a name and no `call_id`. The bridge uses the native user-message fallback, with the text delimited by `<external_goal_objective>` and `</external_goal_objective>`. It does not add a tool invocation. Actual tool outputs such as the result of `update_goal` still require the ID of a matching call. The saved native items remain intact.
 
