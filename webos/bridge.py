@@ -9,6 +9,7 @@ from typing import Final
 from uuid import UUID
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, DummyCookieJar, web
+from capacity import Capacity, WaitUnavailable
 from conversation import (
     InvalidCompletion,
     InvalidRequest,
@@ -363,6 +364,8 @@ def application(gateway: str = GATEWAY) -> web.Application:
     app = web.Application(client_max_size=LIMIT + 1, handler_args={"auto_decompress": False})
     limit_error: Final = f"The JSON body exceeds {LIMIT // (1024 * 1024)} MiB."
 
+    capacity = Capacity()
+
     async def client_lifecycle(app):
         async with ClientSession(
             timeout=ClientTimeout(total=920, connect=5, sock_read=905),
@@ -390,6 +393,7 @@ def application(gateway: str = GATEWAY) -> web.Application:
             if len(raw) > LIMIT:
                 return error(413, limit_error)
             data = json.loads(raw)
+            body_bytes = len(raw)
             del raw
             limits = json.loads(request.headers.get("X-Qcodex-Output-Limits", "{}"))
             model = data.get("model") if isinstance(data, dict) else None
@@ -434,12 +438,35 @@ def application(gateway: str = GATEWAY) -> web.Application:
                 return error(400, f"Duplicate {name} header.")
             if values:
                 headers[name] = values[0]
-        async with app[CLIENT].post(
-            gateway + "/chat/completions",
-            data=wire,
-            headers={**headers, "Content-Type": "application/json"},
-            allow_redirects=False,
-        ) as upstream:
+        wait = 0
+        preference = request.headers.getall("X-Qcodex-Wait-Seconds", [])
+        if preference:
+            value = preference[0]
+            if (
+                len(preference) != 1
+                or not 1 <= len(value) <= 2
+                or not value.isascii()
+                or not value.isdecimal()
+                or not 1 <= int(value) <= 60
+                or not headers.get("Idempotency-Key", "").strip()
+            ):
+                return error(400, "X-Qcodex-Wait-Seconds requires 1 to 60 seconds and an Idempotency-Key.")
+            wait = int(value)
+        slots = catalog[model].get("slots", 0)
+
+        def connected() -> bool:
+            transport = request.transport
+            return transport is not None and not transport.is_closing()
+
+        async with (
+            capacity.slot(model, slots, wait, body_bytes + len(wire), connected),
+            app[CLIENT].post(
+                gateway + "/chat/completions",
+                data=wire,
+                headers={**headers, "Content-Type": "application/json"},
+                allow_redirects=False,
+            ) as upstream,
+        ):
             if upstream.status != 200:
                 return await passthrough(upstream)
             if output is None and data.get("stream"):
@@ -477,6 +504,12 @@ def application(gateway: str = GATEWAY) -> web.Application:
     async def availability(request, handler):
         try:
             return await handler(request)
+        except WaitUnavailable as exc:
+            return web.json_response(
+                {"error": {"code": "capacity_wait_ended", "type": "rate_limit_error", "message": str(exc)}},
+                status=429,
+                headers={"Cache-Control": "no-store", "Retry-After": "2"},
+            )
         except (ClientError, TimeoutError):
             return error(503, "The WebOS gateway is unavailable.")
 

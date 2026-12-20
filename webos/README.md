@@ -22,6 +22,20 @@ Streaming text appears as it arrives. The bridge waits for a valid completion an
 
 WebOS uses HTTP 429 with `account_busy` for occupied account slots and `tier_busy` for a busy worker. Follow the server’s `Retry-After` guidance and reuse the original idempotency key. Once a provider has started generating, an interrupted reply may have a charge. Check the receipt before resending.
 
+## Starting a goal
+
+Use `/goal` followed by the work you want done. A saved goal can be reopened with `qcodex resume`. Check its status with `/goal` and use `/goal resume` if it is paused. If an earlier attempt reported that a call ID was required, keep the existing conversation.
+
+The native goal extension sends `agent.goal_objective` as named, untrusted context. This is a Responses `function_call_output` with an agent namespace, a name and no `call_id`. The bridge uses the native user-message fallback, with the text delimited by `<external_goal_objective>` and `</external_goal_objective>`. It does not add a tool invocation. Actual tool outputs such as the result of `update_goal` still require the ID of a matching call. The saved native items remain intact.
+
+## Waiting for a model
+
+Ordinary API calls keep immediate admission or a busy response. A qcodex client can opt into a short wait on `POST /v1/responses` with `X-Qcodex-Wait-Seconds` from 1 to 60 and a stable `Idempotency-Key`. Reuse that key and reduce the remaining wait after an explicit pre-stream capacity refusal.
+
+The bridge counts requests it is forwarding for each model up to the slot count in the authenticated catalog. An opted-in client can wait its turn before the billing gateway receives the request. Waiters for the same model proceed in order. Disconnecting a waiting client removes it. The gateway authenticates again before admission. Only an admitted generation can incur a model charge.
+
+The wait list belongs to one running bridge process. It stores no transcript on disk. It has room for 16 waiting requests and up to 128 MiB of combined incoming and translated JSON for those requests. A timeout or full wait list returns HTTP 429 with `capacity_wait_ended`. The existing request size limit still applies. Direct Chat Completions traffic, another bridge process or an unavailable worker can still cause a capacity refusal. No request is replayed by the bridge.
+
 ## Structured answers and qcodex chat names
 
 The WebOS Responses endpoint accepts `text.format.type` set to `json_schema`. For example, qcodex can ask the model for a short name for a conversation. The name is a separate model request and uses the same API key and account credits as a reply. A client can see the gateway request ID and worker group in the headers.
@@ -72,7 +86,7 @@ On the gateway host, install from this branch with administrator privileges.
 install -d -m 0755 /opt/webos-responses
 python3 -m venv /opt/webos-responses/venv-1.109.1
 /opt/webos-responses/venv-1.109.1/bin/pip install 'litellm==1.109.1' 'jsonschema==4.26.0'
-install -m 0644 webos/bridge.py webos/conversation.py webos/structured_output.py /opt/webos-responses/
+install -m 0644 webos/bridge.py webos/capacity.py webos/conversation.py webos/structured_output.py /opt/webos-responses/
 install -m 0644 webos/webos-responses.{service,socket} /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now webos-responses.socket
