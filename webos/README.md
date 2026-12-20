@@ -53,7 +53,7 @@ The WebOS Responses endpoint accepts `text.format.type` set to `json_schema`. Fo
       "strict": true,
       "schema": {
         "type": "object",
-        "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 36}},
+        "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 35}},
         "required": ["title"],
         "additionalProperties": false
       }
@@ -70,7 +70,9 @@ The authenticated model catalog lists direct formats in `webos.structured_output
 
 An interactive GPU request can still offer functions alongside a schema. On that path, and on routes that lack direct schema support, the bridge requests one metered function call. A response can contain a client function or the validated final answer. That transport reserves `structured_response`. On CPU routes advertising direct output, a structured answer omits optional tools. A required tool choice is rejected before generation. Use a separate tool turn when the operation must run. A JSON object without a schema requires a direct route.
 
-For the exact qcodex title and recap formats, the bridge selects Low when a provider advertises Low and lacks the Off setting requested by the client. The worker applies the decoding rules for the selected format. The 36-character title limit also applies to the function transport. Ordinary conversation settings stay in place.
+QCodex 0.179 asks for one title of 1 to 35 characters, without tools. The bridge recognizes the strict `codex_output_schema` above on direct JSON routes and caps the call at 512 output tokens. A smaller requested budget still applies. Qwen uses Off for naming. When a provider offers Low and lacks Off, the bridge uses Low for that metadata request.
+
+Ordinary replies keep their own settings. Omitting the output limit lets the worker use the space remaining after the prompt, subject to the account's available credits. An explicit limit from 1 to 400000 is a ceiling within that shared context. A smaller balance or a larger prompt can reduce the actual grant.
 
 ### Similar commands in different apps
 

@@ -28,7 +28,7 @@ class DirectOutputTests(unittest.IsolatedAsyncioTestCase):
 
         async def catalog(request):
             entries = []
-            for model in (GPU, CPU, NEMO, "future-route"):
+            for model in (GPU, CPU, NEMO, "qwen4-r730-gpu", "future-route"):
                 entries.append({
                     "id": model,
                     "webos": {
@@ -129,6 +129,32 @@ class DirectOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("response_format", chat)
         for payload in ({"grammar": GRAMMAR}, {"text": {"format": {"type": "json_object"}}}):
             self.assertEqual((await self.post(**payload)).status, 400)
+            self.assertFalse(self.chats)
+
+    async def test_qcodex_179_title_limit_is_separate_from_normal_replies(self):
+        schema = {**TITLE_SCHEMA, "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 35}}}
+        title = {"format": response_schema(schema)}
+        for model in (GPU, NEMO, "qwen4-r730-gpu"):
+            for explicit, expected in ((None, 512), (1, 1), (100, 100), (400000, 512)):
+                with self.subTest(model=model, limit=explicit):
+                    options = {} if explicit is None else {"max_output_tokens": explicit}
+                    chat = await self.check(
+                        model=model, text=title, stream=True, tools=[], tool_choice="auto",
+                        reasoning={"effort": "none"}, **options,
+                    )
+                    self.assertEqual(chat.get("max_tokens"), expected)
+                    self.assertEqual(chat["reasoning_effort"], "low" if model == NEMO else "off")
+                    self.assertEqual(chat["response_format"]["json_schema"]["schema"], schema)
+                    for key in ("tools", "tool_choice", "parallel_tool_calls"):
+                        self.assertNotIn(key, chat)
+            plain = await self.check(model=model)
+            self.assertNotIn("max_tokens", plain)
+            for fmt in (response_schema(RECAP_SCHEMA), response_schema(schema, "customer_title"),
+                        {**response_schema(schema), "strict": False}):
+                other = await self.check(model=model, text={"format": fmt}, max_output_tokens=400000)
+                self.assertEqual(other["max_tokens"], 400000)
+        for value in (0, -1, True, "512", 1.5, 400001):
+            self.assertEqual((await self.post(text=title, max_output_tokens=value)).status, 400)
             self.assertFalse(self.chats)
 
     async def test_lowest_available_metadata_effort_and_regular_requests(self):

@@ -38,6 +38,11 @@ from structured_output import (
 )
 
 LIMIT: Final = 128 * 1024 * 1024
+TITLE_MAX_TOKENS: Final = 512
+WEBOS_TITLE_SCHEMA: Final = {
+    **TITLE_SCHEMA,
+    "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 35}},
+}
 CODEX_TURN_METADATA_BYTES: Final = 8096
 
 
@@ -219,8 +224,15 @@ def output_transport(
         metadata = (
             spec["name"] == "codex_output_schema"
             and spec.get("strict") is True
-            and spec["schema"] in (TITLE_SCHEMA, RECAP_SCHEMA)
+            and spec["schema"] in (WEBOS_TITLE_SCHEMA, TITLE_SCHEMA, RECAP_SCHEMA)
         )
+        # Native QCodex reaches this boundary without the browser's signed
+        # relay. Give its exact tool-free title the same small budget, once.
+        if metadata and spec["schema"] == WEBOS_TITLE_SCHEMA and not data.get("tools"):
+            limit = chat.get("max_tokens", TITLE_MAX_TOKENS)
+            if type(limit) is not int or not 1 <= limit <= 400000:
+                raise InvalidRequest("Responses max_output_tokens must be an integer from 1 to 400000.")
+            chat["max_tokens"] = min(limit, TITLE_MAX_TOKENS)
         return None, metadata
 
     if fmt["type"] != "json_schema":
