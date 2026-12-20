@@ -84,6 +84,46 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                 body = await response.json()
             return response.status, dict(response.headers), body
 
+    async def test_craft_namespaces_do_not_share_same_named_commands(self) -> None:
+        names = ["mcp__wordcraft", "mcp__solidcraft"]
+        tool = {"name": "execute", "type": "function", "description": "Run a native operation",
+                "parameters": {"type": "object", "properties": {}}}
+        tools = [{"type": "namespace", "name": name, "description": name, "tools": [dict(tool)]} for name in names]
+        expected = [name + "__execute" for name in names]
+        for source, target in (MODELS, MODELS[::-1]):
+            for stream in (True, False):
+                with self.subTest(source=source, stream=stream):
+                    calls = [call(0), call(1)]
+                    for item, name in zip(calls, expected, strict=True):
+                        item["function"]["name"] = name
+                    self.deltas = [{"tool_calls": calls}]
+                    self.finish = "tool_calls"
+                    async with self.client.post(
+                        "/v1/responses",
+                        json={"model": source, "input": [USER], "stream": stream, "tools": tools},
+                        headers={"Authorization": "Bearer fixture"},
+                    ) as reply:
+                        self.assertEqual(reply.status, 200, await reply.text())
+                        if stream:
+                            events = [json.loads(s[5:]) for s in (await reply.text()).splitlines()
+                                      if s.startswith("data:")]
+                            self.assertEqual(events[-1]["type"], "response.completed")
+                            output = events[-1]["response"]["output"]
+                            done = [event["item"] for event in events if event["type"] == "response.output_item.done"]
+                            self.assertEqual(done, output)
+                        else:
+                            output = (await reply.json())["output"]
+                    self.assertEqual([t["function"]["name"] for t in self.requests[-1]["tools"]], expected)
+                    self.assertEqual([(t.get("namespace"), t["name"]) for t in output],
+                                     [(name, "execute") for name in names])
+                    history = [USER, *output, result(1), result(0), USER]
+                    original = copy.deepcopy(history)
+                    wire, _ = translate({"model": target, "tools": tools, "input": history}, set(MODELS), {})
+                    replay = [c for m in wire["messages"] for c in m.get("tool_calls", [])]
+                    self.assertEqual([c["function"]["name"] for c in replay], expected)
+                    self.assertEqual([c["id"] for c in replay], ["call_0", "call_1"])
+                    self.assertEqual(history, original)
+
     async def test_round_trip_and_switch_models(self) -> None:
         for origin, target in (MODELS, MODELS[::-1]):
             for stream in (True, False):

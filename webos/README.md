@@ -64,7 +64,17 @@ The WebOS Responses endpoint accepts `text.format.type` set to `json_schema`. Fo
 
 Send a closed object schema and require each field. Fields can be strings, numbers, integers, booleans, arrays or closed objects. The bridge accepts up to 64 fields per object, five levels below the root and a serialized schema of at most 16 KiB. Use letters, digits, hyphens and underscores in field names. A required text field can use `["string", "null"]` with length limits. This lets a qcodex recap set `next_action` to a short suggestion or to JSON null when nothing remains. Other unions, references, patterns and remote schemas are unsupported.
 
-The bridge uses a single metered function call to get the structured answer. It validates the complete answer before sending JSON or streaming events. Only the exact qcodex title schema above uses the CLI's title cleanup and 36-character limit. For the exact qcodex title and recap formats, the bridge selects Low when the provider advertises Low and lacks an Off setting requested by the client. Ordinary requests keep the caller’s reasoning selection. With `tool_choice` set to `auto`, a declared client function can still be returned for the client to run. Use `none` to request data only. Structured requests reserve `structured_response` and allow one output at a time. Other requests keep the normal streaming path.
+### How the bridge selects a format
+
+The authenticated model catalog lists direct formats in `webos.structured_output`. For an answer without tools, use `text.format` with a supported JSON schema or `{"type":"json_object"}`. A route that lists `gbnf` can also take a single inline `grammar` string, for example `root ::= "yes"`. Leave out tools and `text.format` when sending a grammar. The gateway checks the full answer before returning constrained text, including when streaming.
+
+An interactive GPU request can still offer functions alongside a schema. On that path, and on routes that lack direct schema support, the bridge requests one metered function call. A response can contain a client function or the validated final answer. That transport reserves `structured_response`. On CPU routes advertising direct output, a structured answer omits optional tools. A required tool choice is rejected before generation. Use a separate tool turn when the operation must run. A JSON object without a schema requires a direct route.
+
+For the exact qcodex title and recap formats, the bridge selects Low when a provider advertises Low and lacks the Off setting requested by the client. The worker applies the decoding rules for the selected format. The 36-character title limit also applies to the function transport. Ordinary conversation settings stay in place.
+
+### Similar commands in different apps
+
+The client can offer two `execute` functions in separate namespaces. LiteLLM qualifies the names when preparing Chat Completions messages and restores the original names and namespaces in Responses results. Keep the namespace with the call in saved history. The signed WebOS broker controls which apps can offer a tool, and the chosen editor controls each operation.
 
 An unsupported schema returns HTTP 400 before generation. Incomplete or invalid structured results return HTTP 502 with the gateway request ID when available. Completed work can still cost credits. The bridge never retries generation on its own.
 

@@ -9,6 +9,7 @@ from bridge import application
 
 MODEL = "qwen4-llm-49-gpu"
 NEMO = "nemochonk-llm-60-gpu"
+FUNCTION_ONLY = "fixture-function-only"
 TITLE = {
     "type": "object",
     "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 36}},
@@ -34,7 +35,7 @@ class StructuredTests(unittest.IsolatedAsyncioTestCase):
             if request.headers.get("Authorization") != "Bearer fixture":
                 return web.json_response({}, status=401)
             limited = {"id": NEMO, "webos": {"reasoning_efforts": ["low", "high", "max"]}}
-            return web.json_response({"data": [{"id": MODEL}, limited]})
+            return web.json_response({"data": [{"id": MODEL}, limited, {"id": FUNCTION_ONLY}]})
 
         async def complete(request: web.Request) -> web.StreamResponse:
             data = await request.json()
@@ -160,11 +161,11 @@ class StructuredTests(unittest.IsolatedAsyncioTestCase):
         }
         for stream, action in ((True, None), (False, "Review results")):
             self.result = json.dumps({"summary": "Tests passed", "next_action": action})
-            result = await self.completed(await self.post(stream, recap, tools=[]), stream)
+            result = await self.completed(await self.post(stream, recap, tools=[], model=FUNCTION_ONLY), stream)
             self.assertEqual(json.loads(result["output"][0]["content"][0]["text"]), json.loads(self.result))
         for extra in ({}, {"next_action": 42}, {"next_action": "a" * 201}):
             self.result = json.dumps({"summary": "Tests passed", **extra})
-            self.assertEqual((await self.post(False, recap, tools=[])).status, 502)
+            self.assertEqual((await self.post(False, recap, tools=[], model=FUNCTION_ONLY)).status, 502)
         self.assertEqual(len(self.calls), 5)
         self.result = json.dumps({"summary": "Checked", "next_action": None})
         response = await self.post(False, recap, model=NEMO, reasoning={"effort": "none"})
@@ -201,7 +202,7 @@ class StructuredTests(unittest.IsolatedAsyncioTestCase):
         output = {"type": "json_schema", "name": "short_title", "schema": TITLE, "strict": True}
         response = await self.client.post(
             "/v1/responses",
-            json={"model": MODEL, "input": "Summarize the task", "text": {"format": output}},
+            json={"model": FUNCTION_ONLY, "input": "Summarize the task", "text": {"format": output}},
             headers={"Authorization": "Bearer fixture"},
         )
         result = await self.completed(response, False)

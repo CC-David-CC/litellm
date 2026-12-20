@@ -26,7 +26,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
 )
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolMessage
 from litellm.types.utils import ModelResponseStream
-from structured_output import INVALID, NOT_JSON, StructuredOutput, completed_chunks, configure
+from structured_output import INVALID, NOT_JSON, RECAP_SCHEMA, TITLE_SCHEMA, StructuredOutput, completed_chunks, configure
 
 LIMIT: Final = 128 * 1024 * 1024
 CODEX_TURN_METADATA_BYTES: Final = 8096
@@ -43,6 +43,7 @@ PARAMS: Final = frozenset(
     {
         "model",
         "input",
+        "grammar",
         "instructions",
         "stream",
         "stream_options",
@@ -156,8 +157,76 @@ def order_tool_results(messages: list[AllMessageValues]) -> list[AllMessageValue
     return ordered
 
 
+def requested_format(data: dict) -> dict | None:
+    """Check the Responses shape before LiteLLM reads its options."""
+    text = data.get("text")
+    if text is None:
+        return None
+    if not isinstance(text, dict):
+        raise InvalidRequest("Responses text must be an object.")
+    if "format" not in text:
+        return None
+    fmt = text["format"]
+    if not isinstance(fmt, dict) or fmt.get("type") not in ("text", "json_schema", "json_object"):
+        raise InvalidRequest("Responses text.format must specify text, json_schema or json_object.")
+    if fmt["type"] == "json_schema":
+        if not isinstance(fmt.get("name"), str) or not isinstance(fmt.get("schema"), dict):
+            raise InvalidRequest("Responses text.format.json_schema requires a name and an object schema.")
+    elif len(fmt) != 1:
+        raise InvalidRequest("Unexpected Responses text.format field.")
+    return fmt
+
+
+def output_transport(
+    data: dict, fmt: dict | None, chat: dict, provider: dict
+) -> tuple[StructuredOutput | None, bool]:
+    """Choose a single metered completion using this route's advertised output support."""
+    advertised = provider.get("structured_output", ())
+    formats = advertised if isinstance(advertised, (tuple, list)) else ()
+    optional = data.get("tool_choice", "auto") in ("auto", "none")
+    if "grammar" in data:
+        grammar = data["grammar"]
+        if "gbnf" not in formats or not isinstance(grammar, str) or not grammar.strip():
+            raise InvalidRequest("Responses grammar requires inline GBNF on a route that supports it.")
+        if fmt is not None or data.get("tools") or not optional:
+            raise InvalidRequest("Responses grammar requires a direct answer without tools or text.format.")
+        chat["grammar"] = grammar
+        return None, False
+    if fmt is None or fmt["type"] == "text":
+        return None, False
+
+    # PCC validates the entire answer before emitting constrained text.
+    # Interactive GPU turns can still request a client function through the tool transport.
+    if fmt["type"] in formats and (not chat.get("tools") or provider.get("processor") == "cpu"):
+        if not optional:
+            raise InvalidRequest("Responses direct output cannot satisfy a required tool choice.")
+        for key in ("tools", "tool_choice", "parallel_tool_calls"):
+            chat.pop(key, None)
+        if fmt["type"] == "json_object":
+            chat["response_format"] = fmt
+            return None, False
+        spec = {k: value for k, value in fmt.items() if k != "type"}
+        chat["response_format"] = {"type": "json_schema", "json_schema": spec}
+        metadata = (
+            spec["name"] == "codex_output_schema"
+            and spec.get("strict") is True
+            and spec["schema"] in (TITLE_SCHEMA, RECAP_SCHEMA)
+        )
+        return None, metadata
+
+    if fmt["type"] != "json_schema":
+        raise InvalidRequest("Responses json_object requires a compatible direct-output route without tools.")
+    try:
+        output = configure(chat)
+    except ValueError as exc:
+        raise InvalidRequest(INVALID) from exc
+    if output is None:
+        raise InvalidRequest(INVALID)
+    return output, output.codex_metadata
+
+
 def translate(
-    data: dict, aliases: set[str], limits: dict, efforts: tuple[str, ...] = ()
+    data: dict, aliases: set[str], limits: dict, efforts: tuple[str, ...] = (), provider: dict | None = None
 ) -> tuple[dict, StructuredOutput | None]:
     if not isinstance(data, dict) or data.keys() - PARAMS:
         raise InvalidRequest("Unsupported Responses parameter. Send input history inline and use client-side tools.")
@@ -170,6 +239,7 @@ def translate(
     tools = data.get("tools", [])
     if not isinstance(tools, list) or not all(client_tool(t) for t in tools):
         raise InvalidRequest("Only client-executed function tools are supported.")
+    fmt = requested_format(data)
     history = checked_input(data["input"])
     reasoning = data.get("reasoning") or {}
     if (
@@ -215,13 +285,9 @@ def translate(
         chat["reasoning_effort"] = "off" if effort == "none" else effort
     if data.get("prompt_cache_key") is not None:
         chat["prompt_cache_key"] = data["prompt_cache_key"]
-    try:
-        output = configure(chat)
-    except ValueError as exc:
-        raise InvalidRequest(INVALID) from exc
+    output, metadata = output_transport(data, fmt, chat, provider or {})
     if (
-        output is not None
-        and output.codex_metadata
+        metadata
         and chat.get("reasoning_effort") == "off"
         and "low" in efforts
         and "off" not in efforts
@@ -398,7 +464,7 @@ def application(gateway: str = GATEWAY) -> web.Application:
             limits = json.loads(request.headers.get("X-Qcodex-Output-Limits", "{}"))
             model = data.get("model") if isinstance(data, dict) else None
             efforts = tuple(catalog.get(model, {}).get("reasoning_efforts", ()))
-            chat, output = await asyncio.to_thread(translate, data, set(catalog), limits, efforts)
+            chat, output = await asyncio.to_thread(translate, data, set(catalog), limits, efforts, catalog.get(model))
             wire = json.dumps(chat, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         except web.HTTPRequestEntityTooLarge:
             return error(413, limit_error)
