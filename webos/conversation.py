@@ -107,6 +107,21 @@ def checked_input(history: str | list) -> str | list:
             _parts(item.get("content"), f"{path}.content")
             if item["role"] == "assistant" and not _has_text(item["content"]):
                 _reject(f"{path}.content", "is an empty assistant message")
+        elif kind == "function_call_output" and "call_id" not in item and item.get("namespace") == "agent":
+            # Codex carries untrusted additional context (including /goal) as a
+            # named, unpaired output. Use its user-message fallback for chat.
+            name = item.get("name")
+            if not isinstance(name, str) or not FUNCTION.fullmatch(name):
+                _reject(f"{path}.name", "requires a valid agent context name")
+            value = item.get("output")
+            _text(value, f"{path}.output")
+            if not value.strip():
+                _reject(f"{path}.output", "requires non-empty agent context")
+            projected[index] = {
+                "type": "message",
+                "role": "user",
+                "content": f"<external_{name}>{value}</external_{name}>",
+            }
         elif kind == "reasoning":
             if item.get("encrypted_content"):
                 _reject(f"{path}.encrypted_content", "cannot be serialized to Chat Completions")

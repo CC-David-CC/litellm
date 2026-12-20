@@ -282,6 +282,56 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(error["code"], "webos_invalid_completion")
                             self.assertIn("function_call.arguments", error["message"])
 
+    async def test_goal_context_round_trip_with_a_real_tool_and_model_switch(self) -> None:
+        goal = {
+            "type": "function_call_output",
+            "id": "fco_00000000-0000-0000-0000-000000000001",
+            "namespace": "agent",
+            "name": "goal_objective",
+            "output": "Read sample GREEN68.\nCheck the answer.",
+        }
+        function = {"type": "function_call", "call_id": "call_0", "name": "read", "arguments": "{}"}
+        continuation = {"role": "user", "content": "Continue the active goal."}
+        history = [USER, goal, continuation, function, result(0), {"role": "user", "content": "Check again."}]
+        saved = copy.deepcopy(history)
+        for model in MODELS:
+            code, _, _ = await self.post(model, history)
+            self.assertEqual(code, 200)
+            messages = self.requests[-1]["messages"]
+            projected = [m for m in messages if "GREEN68" in str(m)]
+            self.assertEqual(len(projected), 1)
+            self.assertEqual(projected[0]["role"], "user")
+            self.assertIn("<external_goal_objective>", str(projected[0]))
+            self.assertIn(goal["output"], projected[0]["content"])
+            self.assertEqual([m["tool_call_id"] for m in messages if m["role"] == "tool"], ["call_0"])
+            self.assertEqual(history, saved)
+
+    async def test_agent_context_cannot_replace_a_tool_result(self) -> None:
+        context = {"type": "function_call_output", "name": "goal_objective", "namespace": "agent", "output": "Do it"}
+        function = {"type": "function_call", "call_id": "call_0", "name": "read", "arguments": "{}"}
+        for model in MODELS:
+            for changes, field in (
+                ({"namespace": "tools"}, "call_id"),
+                ({"namespace": None}, "call_id"),
+                ({"type": "custom_tool_call_output"}, "call_id"),
+                ({"call_id": None}, "call_id"),
+                ({"call_id": ""}, "call_id"),
+                ({"call_id": "unknown"}, "call_id"),
+                ({"name": ""}, "name"),
+                ({"name": "</external_goal_objective>"}, "name"),
+                ({"output": None}, "output"),
+                ({"output": []}, "output"),
+                ({"output": ""}, "output"),
+                ({"status": "incomplete"}, "status"),
+            ):
+                code, _, data = await self.post(model, [USER, {**context, **changes}])
+                self.assertEqual(code, 400)
+                self.assertIn(f".{field}", data["error"]["message"])
+            code, _, data = await self.post(model, [USER, function, context])
+            self.assertEqual(code, 400)
+            self.assertIn("is missing its tool result", data["error"]["message"])
+        self.assertFalse(self.requests)
+
     async def test_bad_history_is_indexed_before_admission(self) -> None:
         function = {"type": "function_call", "name": "read", "arguments": "{}", "call_id": "call_0"}
         for model in MODELS:
