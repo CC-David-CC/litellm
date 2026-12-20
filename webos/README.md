@@ -76,6 +76,8 @@ For the exact qcodex title and recap formats, the bridge selects Low when a prov
 
 The client can offer two `execute` functions in separate namespaces. LiteLLM qualifies the names when preparing Chat Completions messages and restores the original names and namespaces in Responses results. Keep the namespace with the call in saved history. The signed WebOS broker controls which apps can offer a tool, and the chosen editor controls each operation.
 
+A model can send a tool name or call ID in several pieces. The bridge joins the pieces for each call before it announces the tool. Text and reasoning still stream as they arrive. A client can show progress from the argument events. Wait for `response.completed` and check the selected window and permissions before running a command. Match each result by `call_id` and keep its namespace with the original call when resuming a conversation
+
 An unsupported schema returns HTTP 400 before generation. Incomplete or invalid structured results return HTTP 502 with the gateway request ID when available. Completed work can still cost credits. The bridge never retries generation on its own.
 
 ## Install

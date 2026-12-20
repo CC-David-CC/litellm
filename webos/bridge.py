@@ -13,6 +13,7 @@ from capacity import Capacity, WaitUnavailable
 from conversation import (
     InvalidCompletion,
     InvalidRequest,
+    StreamedCalls,
     check_projection,
     check_provider_fields,
     checked_answer,
@@ -26,7 +27,15 @@ from litellm.responses.litellm_completion_transformation.transformation import (
 )
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolMessage
 from litellm.types.utils import ModelResponseStream
-from structured_output import INVALID, NOT_JSON, RECAP_SCHEMA, TITLE_SCHEMA, StructuredOutput, completed_chunks, configure
+from structured_output import (
+    INVALID,
+    NOT_JSON,
+    RECAP_SCHEMA,
+    TITLE_SCHEMA,
+    StructuredOutput,
+    completed_chunks,
+    configure,
+)
 
 LIMIT: Final = 128 * 1024 * 1024
 CODEX_TURN_METADATA_BYTES: Final = 8096
@@ -312,6 +321,7 @@ class ChatChunks:
             for item in self.completed:
                 yield item
             return
+        pending: Final = StreamedCalls()
         async for line in self.response.content:
             if not line.startswith(b"data:"):
                 continue
@@ -336,8 +346,26 @@ class ChatChunks:
                     raise InvalidCompletion("Chat Completions assistant.delta requires an object.")
                 check_provider_fields(delta, delta=True)
                 self.finish = choices[0].get("finish_reason") or ""
+                for fragment in delta.get("tool_calls") or ():
+                    pending.add(fragment)
+                if "tool_calls" in delta:
+                    fields: Final = {key: value for key, value in delta.items() if key != "tool_calls"}
+                    if not fields and not self.finish and not chunk.get("usage"):
+                        continue
+                    chunk = {**chunk, "choices": [{**choices[0], "delta": fields}]}
             try:
+                if choices and self.finish and pending:
+                    tail: Final = chunk["choices"][0]
+                    if tail["delta"]:
+                        text: Final = {**tail, "finish_reason": None}
+                        yield ModelResponseStream(**{**chunk, "usage": None, "choices": [text]})
+                        chunk = {**chunk, "choices": [{**tail, "delta": {}}]}
+                    for part in pending.deltas():
+                        entry: Final = {"index": 0, "delta": {"tool_calls": [part]}, "finish_reason": None}
+                        yield ModelResponseStream(**{**chunk, "usage": None, "choices": [entry]})
                 yield ModelResponseStream(**chunk)
+            except InvalidCompletion:
+                raise
             except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
                 raise InvalidCompletion("Invalid Chat Completions assistant.delta.") from exc
         raise ValueError("Upstream stream ended before completion.")

@@ -2,6 +2,9 @@
 
 import json
 import re
+from collections import defaultdict
+from collections.abc import Iterator, Mapping
+from io import StringIO
 from typing import Final, NoReturn
 
 FUNCTION: Final = re.compile(r"[a-zA-Z0-9_-]{1,64}")
@@ -67,6 +70,53 @@ def _call_id(value: object) -> bool:
         and value.isprintable()
         and " " not in value
     )
+
+
+class StreamedCalls:
+    """Chat Completions splits every field by index. Responses needs a final name and ID at item creation."""
+
+    def __init__(self) -> None:
+        self._parts: defaultdict[int, tuple[StringIO, StringIO, StringIO]] = defaultdict(
+            lambda: (StringIO(), StringIO(), StringIO())
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self._parts)
+
+    def add(self, tool: Mapping[str, object]) -> None:
+        index: Final = tool.get("index")
+        if type(index) is not int or not 0 <= index < 128:
+            raise InvalidCompletion("Chat Completions assistant.delta.tool_calls has an invalid index.")
+        function: Final = tool.get("function")
+        if tool.get("type") not in (None, "function") or function is not None and not isinstance(function, dict):
+            raise InvalidCompletion("Chat Completions assistant.delta.tool_calls has an invalid function.")
+        fields: Final = (tool.get("id"), (function or {}).get("name"), (function or {}).get("arguments"))
+        for target, part in zip(self._parts[index], fields, strict=True):
+            if isinstance(part, str):
+                target.write(part)
+            elif part is not None:
+                raise InvalidCompletion("Chat Completions assistant.delta.tool_calls requires text fragments.")
+
+    def deltas(self) -> Iterator[dict[str, object]]:
+        if sorted(self._parts) != list(range(len(self._parts))):
+            raise InvalidCompletion("Chat Completions assistant.delta.tool_calls skipped a call index.")
+        seen: Final[set[str]] = set()
+        for index in range(len(self._parts)):
+            identifier, operation, arguments = self._parts[index]
+            call_id: Final = identifier.getvalue()
+            name: Final = operation.getvalue()
+            if not _call_id(call_id) or call_id in seen or not FUNCTION.fullmatch(name):
+                raise InvalidCompletion("Chat Completions function_call has an invalid name or duplicate call ID.")
+            seen.add(call_id)
+            arguments.seek(0)
+            yield {
+                "index": index,
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments.read(2048)},
+            }
+            while part := arguments.read(2048):
+                yield {"index": index, "function": {"arguments": part}}
 
 
 def _reasoning_for_translation(item: dict, path: str) -> dict:
@@ -167,8 +217,6 @@ def check_provider_fields(message: dict, *, delta: bool = False) -> None:
         if not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools):
             raise InvalidCompletion(f"Chat Completions {path}.tool_calls requires an array of calls.")
         for tool in tools:
-            if delta and (type(tool.get("index")) is not int or not 0 <= tool["index"] < 128):
-                raise InvalidCompletion("Chat Completions assistant.delta.tool_calls has an invalid index.")
             function = tool.get("function")
             if function is not None and not isinstance(function, dict):
                 raise InvalidCompletion(f"Chat Completions {path}.tool_calls has an invalid function.")

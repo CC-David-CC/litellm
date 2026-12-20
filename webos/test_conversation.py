@@ -29,6 +29,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.callers = []
         self.deltas = [ANSWER]
         self.finish = "stop"
+        self.last_delta: dict[str, object] = {}
         self.end = True
         self.busy = False
 
@@ -50,8 +51,10 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                 return web.json_response({**base, "object": "chat.completion", "choices": [choice]})
             stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await stream.prepare(request)
-            for delta in [{"role": "assistant"}, *self.deltas, {}]:
-                choice = {"index": 0, "delta": delta, "finish_reason": None if delta else self.finish}
+            frames: Final = [{"role": "assistant"}, *self.deltas, self.last_delta]
+            for index, delta in enumerate(frames):
+                finish: Final = self.finish if index == len(frames) - 1 else None
+                choice: Final = {"index": 0, "delta": delta, "finish_reason": finish}
                 chunk = {**base, "object": "chat.completion.chunk", "choices": [choice]}
                 await stream.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
             if self.end:
@@ -69,11 +72,11 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.close)
 
     async def post(
-        self, model: str, history: list, stream: bool = True, caller: str = "fixture"
+        self, model: str, history: list, stream: bool = True, caller: str = "fixture", *, tools: list | None = None
     ) -> tuple[int, dict, dict | list]:
         async with self.client.post(
             "/v1/responses",
-            json={"model": model, "input": history, "stream": stream},
+            json={"model": model, "input": history, "stream": stream, **({"tools": tools} if tools else {})},
             headers={"Authorization": "Bearer " + caller},
         ) as response:
             if response.content_type == "text/event-stream":
@@ -265,6 +268,111 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(events[-1]["type"], "response.failed")
                     self.assertEqual(events[-1]["response"]["error"]["code"], "webos_invalid_completion")
                     self.assertFalse(any(event["type"].endswith(".done") for event in events))
+
+    async def test_streamed_call_identity_matches_a_replayed_completion(self) -> None:
+        spaces: Final = ("mcp__weather", "mcp__wordcraft", "mcp__solidcraft")
+        names: Final = ("forecast", "execute", "execute")
+        tools: Final = [
+            {
+                "type": "namespace",
+                "name": namespace,
+                "tools": [{"type": "function", "name": name, "parameters": {"type": "object"}}],
+            }
+            for namespace, name in zip(spaces, names, strict=True)
+        ]
+        expected: Final = [(f"call_{i}", ns, names[i]) for i, ns in enumerate(spaces)]
+        self.finish = "tool_calls"
+        for part in ("name", "id", "both", "late"):
+            for model in MODELS:
+                with self.subTest(model=model, part=part):
+                    names_on_wire: Final = [f"{ns}__{name}" for _, ns, name in expected]
+                    cut: Final = 0 if part == "late" else 5
+                    first: Final = [
+                        {
+                            "index": i,
+                            "type": "function",
+                            "id": "call_" if part in ("both", "id") else f"call_{i}",
+                            "function": {
+                                "name": wire if part == "id" else wire[:cut] or None,
+                                "arguments": "{",
+                            },
+                        }
+                        for i, wire in enumerate(names_on_wire)
+                    ]
+                    last: Final = [
+                        {
+                            "index": i,
+                            "id": str(i) if part in ("both", "id") else None,
+                            "function": {
+                                "name": None if part == "id" else names_on_wire[i][cut:],
+                                "arguments": "}",
+                            },
+                        }
+                        for i in reversed(range(len(spaces)))
+                    ]
+                    self.deltas = [NOTE, {"tool_calls": first}, {"tool_calls": last}]
+                    status, _, events = await self.post(model, [USER], tools=tools)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                    for phase in ("added", "done"):
+                        calls: Final = [
+                            event["item"]
+                            for event in events
+                            if event["type"] == f"response.output_item.{phase}"
+                            and event["item"]["type"] == "function_call"
+                        ]
+                        self.assertEqual([(c["call_id"], c.get("namespace"), c["name"]) for c in calls], expected)
+                    output: Final = events[-1]["response"]["output"]
+                    self.assertEqual([item["type"] for item in output], ["reasoning", *["function_call"] * 3])
+                    self.assertEqual([e["item"] for e in events if e["type"] == "response.output_item.done"], output)
+                    history: Final = [USER, *output, result(2), result(0), result(1)]
+                    replay, _ = translate({"model": model, "input": history}, set(MODELS), {})
+                    assistant: Final = next(m for m in replay["messages"] if m.get("tool_calls"))
+                    self.assertEqual(
+                        [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in assistant["tool_calls"]],
+                        [(cid, f"{ns}__{name}", "{}") for cid, ns, name in expected],
+                    )
+
+    async def test_streamed_call_preserves_text_and_unicode_across_a_large_final_delta(self) -> None:
+        args: Final = json.dumps({"message": "áƛ 文" * 2099}, ensure_ascii=False)
+        self.deltas = [NOTE, {"tool_calls": [{"index": 0, "id": "call_", "function": {"name": "re"}}]}]
+        self.last_delta = {
+            **ANSWER,
+            "tool_calls": [{"index": 0, "id": "0", "function": {"name": "ad", "arguments": args}}],
+        }
+        self.finish = "tool_calls"
+        for model in MODELS:
+            with self.subTest(model=model):
+                _, _, events = await self.post(model, [USER])
+                self.assertEqual(events[-1]["type"], "response.completed")
+                output: Final = events[-1]["response"]["output"]
+                self.assertEqual([i["type"] for i in output], ["reasoning", "message", "function_call"])
+                self.assertEqual(output[1]["content"][0]["text"], ANSWER["content"])
+                self.assertEqual(output[2]["call_id"], "call_0")
+                self.assertEqual(output[2]["arguments"], args)
+                parts: Final = [e for e in events if e["type"] == "response.function_call_arguments.delta"]
+                self.assertEqual("".join(e["delta"] for e in parts), args)
+                self.assertTrue(all(e["item_id"] == output[2]["id"] for e in parts))
+                self.assertEqual([e["item"] for e in events if e["type"] == "response.output_item.done"], output)
+
+    async def test_streamed_tool_identity_must_be_complete_and_unambiguous(self) -> None:
+        self.finish = "tool_calls"
+        for malformed in (
+            [{**call(0), "id": None}],
+            [{**call(0), "id": "bad id"}],
+            [call(0), {**call(1), "id": "call_0"}],
+            [call(0), call(2)],
+            [{**call(0), "function": {"arguments": "{}"}}],
+            [{**call(0), "id": 7}],
+            [{**call(0), "function": {"name": "read", "arguments": 9}}],
+        ):
+            self.deltas = [NOTE, {"tool_calls": malformed}]
+            with self.subTest(malformed=malformed):
+                _, _, events = await self.post(MODELS[0], [USER])
+                self.assertEqual(events[-1]["type"], "response.failed")
+                self.assertEqual(events[-1]["response"]["error"]["code"], "webos_invalid_completion")
+                self.assertRegex(events[-1]["response"]["error"]["message"], "function_call|tool_calls")
+                self.assertFalse(any(event["type"].endswith(".done") for event in events))
 
     async def test_fragmented_parallel_calls_commit_in_order(self) -> None:
         self.deltas = [
